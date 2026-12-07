@@ -116,3 +116,21 @@ integration showed; values are filtered to 1–5 V, so padding never publishes.
   permits `xpeng/obd/#` and `homeassistant/sensor/+/config` but not `#`.
 * The Pi's Bluetooth and Wi-Fi share one chip. Wide-open archiving over Wi-Fi
   slows the BLE reads but does not break them.
+* **D-Bus connections leaked, and that silently broke `nmcli` (found 2026-12-06).**
+  The A5E's dbus-fast leaves the bus socket open when `MessageBus.disconnect()`
+  runs, and bleak opens a fresh system-bus connection per connection attempt, so
+  every failed GATT connect leaked one. After ~5 h the agent held **270**
+  connections; root's per-user D-Bus limit is 256, and `nmcli` (and every other
+  root bus client) started failing with `LimitsExceeded`. `systemctl` was
+  unaffected — it uses systemd's private socket, not the bus.
+  Three things now prevent it:
+  1. `patch_dbus_fast_disconnect()` (called in `agent.py main()`) wraps
+     `MessageBus.disconnect` and closes the socket itself; if a future dbus-fast
+     already closes it, the wrapper is a no-op.
+  2. `_release_client_bus()` closes the bus a failed `BleakClient.connect()` left
+     behind, in the cases where bleak skips its own cleanup.
+  3. A guard in `_loop` exits the agent (`SystemExit(3)`, restarted by systemd)
+     when it holds more than `MAX_SOCKETS` (96) sockets, so an unreproduced leak
+     can never reach the limit.
+  Confirm a healthy agent with `ls -l /proc/$(pgrep -f agent.py)/fd | grep -c socket`
+  — about 9–11. The unit has `Restart=always`, so an exit is a ~30 s gap.

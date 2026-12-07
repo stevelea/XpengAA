@@ -29,7 +29,8 @@ REPO="$(dirname "$HERE")"
 
 install -m 755 "$REPO/run/xpeng-tz-kernel.sh" /usr/local/sbin/xpeng-tz-kernel
 install -m 755 "$REPO/run/xpeng-cam-mount.sh" /usr/local/sbin/xpeng-cam-mount
-log "scripts installed in /usr/local/sbin"
+install -m 755 "$REPO/run/xpeng-wifi-home.sh" /usr/local/bin/xpeng-wifi-home
+log "scripts installed in /usr/local/sbin and /usr/local/bin"
 
 cat > /etc/systemd/system/xpeng-gadget.service <<'UNIT'
 [Unit]
@@ -88,6 +89,30 @@ ExecStart=/usr/local/sbin/xpeng-tz-kernel
 WantedBy=multi-user.target
 UNIT
 
+cat > /etc/systemd/system/xpeng-wifi-home.service <<'UNIT'
+[Unit]
+Description=XPENGUSB: switch back to the home Wi-Fi when it is visible
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/xpeng-wifi-home
+UNIT
+
+cat > /etc/systemd/system/xpeng-wifi-home.timer <<'UNIT'
+[Unit]
+Description=XPENGUSB: check for the home Wi-Fi every 2 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+AccuracySec=20s
+Unit=xpeng-wifi-home.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+
 # The archiver reads /mnt/cam, so it must start after the mount exists.
 mkdir -p /etc/systemd/system/teslausb.service.d
 cat > /etc/systemd/system/teslausb.service.d/after-xpeng-cam.conf <<'UNIT'
@@ -97,6 +122,6 @@ Wants=xpeng-cam.service xpeng-tz.service
 UNIT
 
 systemctl daemon-reload
-systemctl enable xpeng-gadget.service xpeng-cam.service xpeng-tz.service >/dev/null 2>&1 || true
+systemctl enable xpeng-gadget.service xpeng-cam.service xpeng-tz.service xpeng-wifi-home.timer >/dev/null 2>&1 || true
 log "units installed and enabled"
-log "start them with: systemctl start xpeng-gadget xpeng-cam xpeng-tz"
+log "start them with: systemctl start xpeng-gadget xpeng-cam xpeng-tz xpeng-wifi-home.timer"

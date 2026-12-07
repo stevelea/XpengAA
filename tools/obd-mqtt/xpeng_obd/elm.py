@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -156,6 +157,88 @@ def _nrc_text(nrc: int) -> str:
     }.get(nrc, "unknown")
 
 
+def _client_bus_sock(client: Any) -> Any:
+    """Return the D-Bus socket a BleakClient backend is holding, if any."""
+    backend = getattr(client, "_backend", None)
+    bus = getattr(backend, "_bus", None) if backend is not None else None
+    return getattr(bus, "_sock", None) if bus is not None else None
+
+
+def _close_bus_sock(sock: Any) -> None:
+    """Free a dbus-fast socket that its own disconnect() left open.
+
+    Measured on the A5E (2026-12-06): dbus-fast's MessageBus.disconnect() here
+    does not close the underlying fd - the socket survives, and detach() still
+    reports it. bleak opens a fresh system-bus connection for every connection
+    attempt and for every client, so each failed connect leaks one socket:
+    211 failed GATT connects left 270 open, root hit dbus-daemon's 256
+    connections-per-user limit, and `nmcli` started failing with
+    LimitsExceeded. detach() marks the socket closed in Python before os.close()
+    takes the fd, so a later garbage collection cannot double-close a reused
+    descriptor.
+    """
+    if sock is None:
+        return
+    try:
+        fd = sock.detach()
+    except (OSError, ValueError):
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _release_client_bus(client: Any) -> None:
+    """Tear down a BleakClient backend that never finished connecting."""
+    backend = getattr(client, "_backend", None)
+    bus = getattr(backend, "_bus", None) if backend is not None else None
+    # Capture the socket first: MessageBus.disconnect() nulls _sock and then
+    # fails to close the fd it no longer references (that is the leak).
+    sock = getattr(bus, "_sock", None) if bus is not None else None
+    if bus is not None:
+        try:
+            bus.disconnect()
+        except Exception:  # noqa: BLE001 - best effort teardown
+            pass
+    _close_bus_sock(sock)
+    if backend is not None:
+        try:
+            backend._bus = None
+        except Exception:  # noqa: BLE001 - best effort teardown
+            pass
+
+
+def patch_dbus_fast_disconnect() -> None:
+    """Make MessageBus.disconnect() close its socket for real.
+
+    dbus-fast as installed here leaves the fd open after disconnect() - the
+    socket survives and detach() still reports it. bleak opens a system-bus
+    connection for every connection attempt, so each failed connect leaks one:
+    measured on the A5E, 211 failed GATT connects left 270 connections open and
+    root hit dbus-daemon's 256-per-user limit, after which nmcli failed with
+    LimitsExceeded.
+
+    Wrapping the method covers every bus in the process, including the ones
+    bleak creates internally and the global BlueZ manager, and is idempotent.
+    If a future dbus-fast already closes the socket, detach() raises and the
+    wrapper does nothing.
+    """
+    from dbus_fast.aio import MessageBus  # noqa: PLC0415 - optional at import
+
+    if getattr(MessageBus, "_xpeng_disconnect_patched", False):
+        return
+    original = MessageBus.disconnect
+
+    def disconnect(self: Any) -> None:
+        sock = getattr(self, "_sock", None)
+        original(self)
+        _close_bus_sock(sock)
+
+    MessageBus.disconnect = disconnect  # type: ignore[method-assign]
+    MessageBus._xpeng_disconnect_patched = True  # type: ignore[attr-defined]
+
+
 class Elm327:
     """A single ELM327 adapter connection."""
 
@@ -232,31 +315,43 @@ class Elm327:
             except Exception as exc:  # noqa: BLE001 - wrap everything bleak raises
                 last = exc
                 self._client = None
+                # bleak leaves this attempt's D-Bus connection open; see
+                # _release_client_bus.
+                _release_client_bus(client)
                 await asyncio.sleep(1.0 + attempt)
         else:
             raise ElmDisconnected(f"GATT connect to {label} failed: {last}") from last
 
-        self.info.gatt = _dump_gatt(self._client)
-        await self._resolve_chars()
-        self.info.write_uuid = self._write_uuid or ""
-        self.info.notify_uuid = self._notify_uuid or ""
-        _LOGGER.debug(
-            "%s: connected (write %s notify %s)",
-            self._address, self._write_uuid, self._notify_uuid,
-        )
+        try:
+            self.info.gatt = _dump_gatt(self._client)
+            await self._resolve_chars()
+            self.info.write_uuid = self._write_uuid or ""
+            self.info.notify_uuid = self._notify_uuid or ""
+            _LOGGER.debug(
+                "%s: connected (write %s notify %s)",
+                self._address, self._write_uuid, self._notify_uuid,
+            )
 
-        await self._async_init()
+            await self._async_init()
+        except Exception:
+            # A half-initialised link still holds a connection and a socket.
+            await self.async_disconnect()
+            raise
         return self.info
 
     async def async_disconnect(self) -> None:
         """Tear the link down."""
         self._context = None
         client, self._client = self._client, None
-        if client is not None:
-            try:
-                await client.disconnect()
-            except Exception:  # noqa: BLE001 - best effort
-                pass
+        if client is None:
+            return
+        # Capture the bus socket first: bleak nulls _bus during disconnect().
+        sock = _client_bus_sock(client)
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        _close_bus_sock(sock)
 
     def _candidate_pairs(self) -> list[tuple[str, str]]:
         """Ordered (notify_uuid, write_uuid) pairs worth trying.

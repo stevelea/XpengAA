@@ -187,6 +187,12 @@ function policy_allows {
 STATE="$(network_state)"
 if ! policy_allows "$STATE"; then
   log "network=$STATE policy=$POLICY - nothing to do"
+  # The counters have not been refreshed yet, so emitting here would replace
+  # the last real view with drive_clips 0 / drive_free_mb 0. Keep the previous
+  # status.json instead; the next allowed run overwrites it with real numbers.
+  if [ "$LANE" = "normal" ] && [ -r "$STATUS_FILE" ]; then
+    exit 0
+  fi
   STATUS_STATE="idle"
   status_emit idle
   exit 0

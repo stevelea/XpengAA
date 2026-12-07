@@ -1,12 +1,17 @@
 # XpengUSB
 
-A small ARM board that presents itself to an **XPENG** as a USB drive, copies the car's
-dashcam clips to a NAS, and keeps the car's card clear — with the car's own drive still
-working normally.
+An ARM board that presents itself to an **XPENG** as a USB drive, copies the car's
+dashcam clips to a NAS, and keeps the car's drive clear — with the car's own dashcam
+still working normally.
 
-**Boards:** Raspberry Pi Zero W/2W, Orange Pi Zero 2W (Armbian), and the **Radxa Cubie A5E**
-(Allwinner A527, vendor Debian 11) which is the current car board — see
-[`doc/A5E.md`](doc/A5E.md) for its bring-up, including why it needs the vendor kernel.
+**Reference board: Radxa Cubie A5E** (Allwinner A527, 8× Cortex-A55, vendor Debian 11,
+root on NVMe). It is the board in the car; [`doc/A5E.md`](doc/A5E.md) is its hardware
+and bring-up record.
+
+**Also works on:** Raspberry Pi Zero W/2W and Orange Pi Zero 2W — same archiver, same
+clip layout. The Pi Zero W path is proven in a real car, but its **SD card proved
+unreliable** under constant dashcam writes and cabin heat, which is why the car board
+moved to the A5E and an NVMe boot disk.
 
 **Fork of [TeslaUSB](https://github.com/marcone/teslausb)** (MIT, © 2018 cimryan). The USB
 gadget, the archiving loop and the install machinery are TeslaUSB's; the XPENG clip layout,
@@ -16,25 +21,27 @@ the two-lane design and everything described below are this fork.
 
 ## Status: what has actually been run on hardware
 
-Verified on a real car on **2026-11-08** (Pi Zero W rev 1.1, 256 GB card):
+Verified in real cars on **2026-11-08** (Pi Zero W) and from **2026-12-04** (Cubie A5E,
+still the car board):
 
 | | |
 |---|---|
-| The XPENG accepts the Pi as its dashcam drive | ✅ |
-| Records normal clips (`DVR_…`) and emergency clips (`EMER_…`) to it | ✅ |
+| The XPENG accepts the board as its dashcam drive | ✅ both boards |
+| Records normal (`DVR_…`) and emergency (`EMER_…`) clips to it | ✅ |
 | Does **not** reformat the drive; our folders survive | ✅ |
 | Clips archive to the NAS over SMB, size-verified | ✅ |
-| Verified from a **read-only loop mount while the car had the drive open** — no unmount, no complaint | ✅ |
-| Clips browsable in the dashcam viewer, noodgeval/normal labelled correctly | ✅ |
+| Verified from a **read-only loop mount while the car had the drive open** — no unmount | ✅ |
+| Clips browsable in the dashcam viewer, emergency/normal labelled correctly | ✅ |
 | Live view in Frigate (3 cameras) — optional | ✅ |
-| Settings page on the Pi (port 8081) | ✅ installed and used |
+| Settings page on the board (port 8081) | ✅ five pages on the A5E |
 | Delete-from-drive / retention logic | ✅ unit-tested (45 assertions) |
-| Unattended scheduling | ❌ **not built yet** — archiving is run on demand |
-| Drive image larger than 64 GiB | ✅ 160 GiB image, recording in the car |
-| Two volumes on one USB port (dashcam + music) | ✅ recorder uses LUN 0, the head unit plays LUN 1, both at once |
-| OBD-II → MQTT bridge reading the car over BLE | ✅ 30/30 PIDs, Home Assistant discovery |
+| Unattended archiving | ✅ `xpeng-loop.service`, running continuously |
+| Drive image larger than 64 GiB | ✅ 160 GiB on the A5E |
+| Two volumes on one USB port (dashcam + music) | ✅ recorder uses LUN 0, head unit plays LUN 1 |
+| OBD-II → MQTT bridge reading the car over BLE | ✅ ~300 entities, Home Assistant discovery |
 | Off-site access (Tailscale) | ✅ SSH and the web UI over the tailnet |
-| Performance page with history (top processes, load/memory/temp) | ✅ (A5E) |
+| Wi-Fi returns to home by itself | ✅ `xpeng-wifi-home.timer` (A5E) |
+| Performance page with history (top processes, load/memory/temp) | ✅ A5E |
 | XGuard (parking guard) footage | ❌ never seen on a stick; may live in internal storage |
 
 Details, measurements and the failures behind them: [`doc/XpengPort.md`](doc/XpengPort.md).
@@ -44,7 +51,7 @@ Details, measurements and the failures behind them: [`doc/XpengPort.md`](doc/Xpe
 ## What it does
 
 ```
-car ──USB──▶ Pi Zero W ──▶ XP_DCIM/ + XP_EMER_DCIM/ on the emulated drive
+car ──USB──▶ board (Cubie A5E) ──▶ XP_DCIM/ + XP_EMER_DCIM/ on the emulated drive
                                 │
                                 ├─ emergency lane ─▶ NAS (on any network)
                                 └─ normal lane    ─▶ NAS (at home, on Wi-Fi)
@@ -73,18 +80,37 @@ XP_EMER_DCIM/EMER_[E_…_E]<timestamp>_front.mp4     emergency (button or automa
 Emergency clips are **never deleted by the car** — a card full of them stops recording. That
 is the main reason this project exists.
 
-## Hardware tested
+## Hardware
 
-| | |
-|---|---|
-| Board | **Raspberry Pi Zero W rev 1.1** (single OTG port: device *xor* host) |
-| Card | 256 GB, Raspberry Pi OS Bookworm Lite armhf |
-| Drive image | 64 GiB file, MBR + FAT32, `/piusb.bin` |
-| Car | XPENG with USB-A centre-console port |
-| Cable | USB-A male → micro-USB male, into the **middle** port (never `PWR IN`), ≤30 cm, no hub |
-| Wi-Fi | 2.4 GHz only on this board |
+| | **Cubie A5E — current** | Pi Zero W — legacy |
+|---|---|---|
+| SoC | Allwinner A527, 8× Cortex-A55, 2 GB | BCM2835, single core, 512 MB |
+| OS | vendor Debian 11, kernel 5.15.147-aw2501, U-Boot in SPI | Raspberry Pi OS Bookworm Lite |
+| Boot disk | **NVMe** (root on `nvme0n1p3`, 238 G) | SD card — **proved unreliable** |
+| Drive images | 160 GiB cam + 32 GiB music, sparse files on NVMe | 64 GiB, `/piusb.bin` on SD |
+| USB | Type-C OTG, `dr_mode=peripheral`, in the car's **end** USB-A port | micro-USB OTG, middle port |
+| Wi-Fi | Wi-Fi 6, 2.4 + 5 GHz | 2.4 GHz only |
+| Thermal | 69–95 °C under load, throttles to 408 MHz — see `doc/A5E.md` § Cooling | runs cool |
+
+The Pi Zero W, Orange Pi Zero 2W and A5E all do the two-LUN gadget. The A5E is the one in
+the car because it has NVMe (no SD wear), real 5 GHz Wi-Fi and enough CPU for the archiver
+plus the OBD bridge plus Tailscale.
 
 ## Install
+
+**Radxa Cubie A5E (current path).** The vendor image needs Radxa's bootloader in SPI and a
+vendor kernel for OTG; the full sequence is in [`doc/A5E.md`](doc/A5E.md). Once the board
+boots the vendor system from NVMe:
+
+```bash
+# on the board, as root, from a checkout (the reference image keeps one in /opt/xpeng-src)
+bash setup/armbian/install-xpeng.sh   # drive image, gadget, units, loop service
+```
+
+It also calls `tools/xpeng-install-units.sh`, which writes the gadget/cam/tz/loop units and
+the Wi-Fi switch timer.
+
+**Raspberry Pi Zero W/2W (legacy, still supported).**
 
 1. Flash Raspberry Pi OS Bookworm Lite, create the first-boot user and enable SSH.
 2. Prepare the boot partition (hostname, Wi-Fi, gadget overlay, console):
@@ -98,13 +124,10 @@ is the main reason this project exists.
    ```bash
    REPO=stevelea BRANCH=main XPENG_MODE=true bash setup/pi/setup-teslausb
    ```
-4. On the Pi, prove the gadget before involving the car:
+4. Prove the gadget before involving the car: `sudo bash tools/xpeng-gadget-test.sh`.
 
-   ```bash
-   sudo bash tools/xpeng-gadget-test.sh
-   ```
-5. Put settings in `/root/teslausb_setup_variables.conf` (see below), or use the optional
-   settings page: `sudo bash tools/xpeng-settings/install.sh`.
+The Pi path works, but the **SD card did not survive** months of continuous dashcam
+writes and cabin heat; treat it as a development/bench path, not a long-term car install.
 
 ## Settings
 
@@ -122,8 +145,13 @@ All optional; the defaults are inert. Full list in
 | `XPENG_RETENTION_DAYS` | `0` | keep the **NAS archive** for N days; `0` = forever |
 | `XPENG_EXTRA_DIRS` | *(empty)* | extra clip folders treated as emergency (e.g. a future XGuard folder) |
 
-Wi-Fi takes a list of home networks, plus an optional **fallback** with its own password
-(useful for a car's own hotspot, joined only when home is out of range):
+**Wi-Fi.** On the A5E both networks are NetworkManager profiles: the home SSID at priority
+100 and the car/phone hotspot at a lower priority. NetworkManager does **not** preempt a
+live connection, so `xpeng-wifi-home.timer` re-checks every 2 minutes and switches back to
+the home SSID when it is visible — without it the board would sit on the hotspot at home and
+the normal lane would never sync.
+
+On the Pi path, Wi-Fi is baked into the card instead:
 
 ```bash
 XPENG_WIFI_SSID="my-home-wifi" XPENG_WIFI_PASSWORD="…" \
@@ -148,8 +176,8 @@ that at ~3 % of a core, software encoding costs ~43 %. See
 
 ## Optional: settings page and web viewer
 
-- `tools/xpeng-settings/` — a dependency-free settings page for the Pi (port 8081), editing a
-  whitelist of values with type validation.
+- `tools/xpeng-settings/` — a dependency-free settings page (port 8081): status, settings,
+  Wi-Fi, OBD and performance pages.
 - A web viewer is *not* included. Any viewer that indexes `XP_DCIM` and `XP_EMER_DCIM` works;
   the reference deployment points an existing XPENG viewer at the archive.
 
@@ -167,24 +195,27 @@ With `XPENG_MODE` unset the Tesla code path is unchanged.
 
 ## Documentation
 
-- [`doc/A5E.md`](doc/A5E.md) — the A5E bring-up: vendor kernel requirement, SPI boot chain,
-  dual-LUN drive layout, bullseye/Python 3.9 notes.
+- [`doc/A5E.md`](doc/A5E.md) — **the current board**: vendor-kernel requirement, SPI boot
+  chain, dual-LUN drive layout, bullseye/Python 3.9 notes, cooling, Wi-Fi return.
 - [`doc/XpengPort.md`](doc/XpengPort.md) — the design record: measured clip layout, the
   Tailscale subnet-route trap, FAT/wall-clock handling, Frigate integration, retention.
-  **Read this first.**
-- [`doc/P0-gadget-bringup.md`](doc/P0-gadget-bringup.md) — hardware bring-up checklist and
+- [`doc/P0-gadget-bringup.md`](doc/P0-gadget-bringup.md) — the Pi bring-up checklist and
   results, including the `dr_mode=host` trap.
 - [`doc/`](doc) — upstream TeslaUSB documentation, still valid for the install machinery.
 - [`AGENTS.md`](AGENTS.md) — project map (layout, commands, gotchas).
 
 ## Roadmap
 
-1. **Automate the archiver** — a service running the loop; today it is started by hand.
-2. Decide the deletion trigger: an idle window with the drive attached, or a "car is home,
+1. **Thermals on the A5E** — it runs 69–95 °C and throttles to 408 MHz most of the time;
+   a heatsink/vented case is the next physical change (`doc/A5E.md` § Cooling).
+2. Confirm the Wi-Fi switch in both directions over a few more drives (home → hotspot on
+   departure currently relies on NetworkManager noticing the home SSID is gone).
+3. **GPS/LTE (planned, not built)** — the M.2 slot is used by the NVMe and M.2/USB 3.0 are
+   mutually exclusive on this board, so this will be USB-based; the car port's power budget,
+   antenna routing and the "home" network gate all need work first.
+4. Decide the deletion trigger: an idle window with the drive attached, or a "car is home,
    drain it" action.
-3. Test whether the car accepts a drive image larger than 64 GiB (needed for a 14-day window
-   with all views: ≈110 GB).
-4. Test whether XGuard footage ever reaches the stick.
+5. Test whether XGuard footage ever reaches the stick.
 
 ## Credit and license
 

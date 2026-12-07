@@ -1,25 +1,30 @@
 # XpengUSB
 
 Fork of `stevelea/teslausb` (upstream `marcone/teslausb`), being turned into an
-**XPENG** dashcam archiver: a Raspberry Pi presents itself to the car as a USB
+**XPENG** dashcam archiver: a small ARM board presents itself to the car as a USB
 drive, archives `XP_DCIM` / `XP_EMER_DCIM` clips to a NAS (or Google Drive via
 rclone), optionally over Tailscale, and deletes them only after a verified upload.
 
-**Verified on hardware (2026-11-08):** the car records normal and emergency clips to the Pi,
-the archive lands on the NAS and verifies, and the clips are browsable in a dashcam viewer.
-Frigate live view is optional and works. Scheduling is **not** automated yet.
+**Verified in the car** (2026-11-08 on a Pi Zero W; continuously since 2026-12-04 on the
+Cubie A5E): the car records normal and emergency clips to the board, the archive lands on
+the NAS and verifies, and the clips are browsable in a dashcam viewer. Frigate live view is
+optional and works. The archiver runs as `xpeng-loop.service`; the A5E also carries the
+music LUN, the OBD bridge and the Wi-Fi home-switch timer.
 
-**Board since 2026-11-17: Orange Pi Zero 2W (H618)** — hostname `xpeng-board`, 192.0.2.50,
-Armbian 26.11 trixie / kernel 6.18.63, installed by `setup/armbian/install-xpeng.sh`.
-The Pi Zero W card was reflashed for it after rescuing 303 unarchived clips. Reach it with
-`ssh xpeng-board` — that entry ProxyJumps via the wired `lan-jump` box because this Mac's Wi-Fi
-cannot ARP Wi-Fi clients.
+**Car board since 2026-12-04: Radxa Cubie A5E** (Allwinner A527, 8× A55, 2 GB, Wi-Fi 6,
+vendor Debian 11 kernel 5.15.147-20-aw2501, U-Boot in SPI, root on NVMe) — `doc/A5E.md` is
+its hardware record, `setup/armbian/install-xpeng.sh` the install path. It replaced the Pi
+Zero W after the **SD card proved unreliable** under constant dashcam writes and cabin heat
+(that card also needed a 303-clip rescue first); the Orange Pi Zero 2W (`opixpeng`, Armbian)
+is the fallback board. All three paths still work. The A5E is reached over the tailnet —
+the Mac cannot ARP Wi-Fi clients on the LAN, so LAN SSH goes via a jump host.
 
 **Branch `main` holds the first implementation:** `run/xpeng-{loop,archive,network-state}.sh`
 behind `XPENG_MODE=true`, with `tests/xpeng-test.sh` (45 assertions, runs on macOS/Linux, no
-board needed). The Tesla path is untouched when `XPENG_MODE` is off. Read
-[`doc/XpengPort.md`](doc/XpengPort.md) first — it has the measured car layout, the design and
-the hardware verdicts.
+board needed). The Tesla path is untouched when `XPENG_MODE` is off. Start with
+[`doc/A5E.md`](doc/A5E.md) for the current board, then
+[`doc/XpengPort.md`](doc/XpengPort.md) for the measured car layout, the design and the
+hardware verdicts.
 
 ## Layout
 
@@ -31,6 +36,12 @@ the hardware verdicts.
   verify by size → delete (only when idle). Takes a *directory* as source, so it runs on
   any box.
 - `run/xpeng-network-state.sh` — prints `home|wifi|other|none`; `XPENG_FORCE_STATE` for tests.
+- `run/xpeng-wifi-home.sh` — switches back to the home SSID (`XPENG_HOME_SSID`, from the
+  root-only config) once it is visible. NetworkManager does not preempt an active connection,
+  so a board that drove home on the phone hotspot stays there, the network state reads
+  `wifi`, and the normal lane skips its NAS sync. Runs from `xpeng-wifi-home.timer` every
+  2 min; reads the scan cache, switches above 40% signal, logs only the switch. Installed by
+  `tools/xpeng-install-units.sh`.
 - `run/xpeng-lan-pin.sh` — with Tailscale `--accept-routes`, table 52 hijacks the whole
   home LAN; this pins the archive host to the local gateway while on the LAN, and removes
   the pin when away. Runs from a 30 s timer.
@@ -46,13 +57,19 @@ the hardware verdicts.
 - `doc/` — upstream docs; `doc/XpengPort.md` is ours, and `doc/P0-gadget-bringup.md`
   is the hardware bring-up checklist.
 - `setup/armbian/install-xpeng.sh` — **the non-Pi (P7) install path**: configfs + musb gadget,
-  64 GiB sparse drive image at `/backingfiles/cam_disk.bin`, units, and the loop service. No
+  a sparse drive image at `/backingfiles/cam_disk.bin` (64 GiB on a fresh install, 160 GiB on
+  the A5E), units, and the loop service. It calls `tools/xpeng-install-units.sh` itself. No
   dwc2, no `config.txt`, no partition surgery — the OTG port is `dr_mode = peripheral` in
   mainline and the image is a file on the root filesystem.
 - `tools/xpeng-gadget-test.sh` — run **on the Pi** to make it present a drive
   (`g_mass_storage`, MBR+FAT32 image with `XP_DCIM`/`XP_EMER_DCIM`).
 - `tools/xpeng-drive-inventory.sh` — run **on the Pi**: mounts the drive image read-only and
   lists its folders and newest clips. Answers "did the car write anything, and where?".
+- `tools/xpeng-music-import.sh` — run **on the board**: imports sftp-staged music
+  (`/srv/music-staging`, group-writable for `stevelea`) into the MUSIC volume
+  (`/backingfiles/music_disk.bin`) — stops the gadget, rw-mounts the image,
+  rsyncs into `Music/`, restarts the gadget. `--dry-run` / `--force` / `--keep-gadget`.
+  Installed on the car board as `/usr/local/bin/xpeng-music-import`.
 - `tools/xpeng-settings/` — the Pi's settings page (stdlib Python, port 8081). `install.sh`
   also purges nginx from the Pi.
 - `tools/obd-mqtt/` — standalone OBD-II → MQTT bridge for the same board: the `ha-odb`
@@ -113,6 +130,23 @@ the hardware verdicts.
   settle/empty test.
 - `tailscaled` state must be moved into `/mutable` or the node re-auths every boot
   (the root filesystem is read-only) — same treatment as `/var/lib/NetworkManager`.
+- **The A5E vendor kernel has no `/proc/<pid>/io`** (`CONFIG_TASK_IO_ACCOUNTING` off, so
+  not even `/proc/1/io` exists). `run/waitforidle` therefore never leaves its
+  UNDETERMINED state there and returns "busy" after 90 s. Deletion still happens because
+  `XPENG_REQUIRE_IDLE_FOR_DELETE` defaults to 0 — do not set it to 1 on that board
+  without another idle signal. `tools/xpeng-music-import.sh` uses the cam image's mtime
+  (`/backingfiles/cam_disk.bin`) as its "is the car writing?" signal instead.
+- **A gadget stop/start is not free**: the car re-enumerated by itself after one (verified
+  2026-12-06, recorder resumed within seconds), but the drive is away for the whole copy
+  plus the fsync — ~50 s for 928 MB — not "a few seconds".
+- **Root's D-Bus connections can be exhausted by a leaking client.** The limit is 256 per
+  user (compiled into dbus-daemon; commented out in `/usr/share/dbus-1/system.conf`).
+  When it is hit, `nmcli` and other root bus clients fail with `LimitsExceeded`, while
+  `systemctl` keeps working — it uses systemd's private socket. The OBD bridge leaked one
+  connection per failed BLE connect (270 after ~5 h, found 2026-12-06);
+  `tools/obd-mqtt` now patches dbus-fast's `disconnect`, releases failed connects, and
+  exits above 96 sockets. Diagnose with
+  `ls -l /proc/$(pgrep -f agent.py)/fd | grep -c socket` (healthy ≈ 10).
 
 <!-- dsh-context-pointer -->
 ## Workspace context — read before exploring

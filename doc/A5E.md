@@ -2,8 +2,15 @@
 
 The A5E is the current car board: 2 GB RAM, Wi-Fi 6 + BT 5.4, 2 × GbE, an M.2 M-key
 socket for an NVMe SSD, microSD, SPI NOR, and a **USB-C port wired as an OTG device
-port**. It replaces the Orange Pi Zero 2W because it has far more headroom and a
-writable SSD.
+port**. It replaced the Raspberry Pi Zero W — whose **SD card proved unreliable** under
+constant dashcam writes and cabin heat — and the Orange Pi Zero 2W, because the A5E has
+far more headroom and an NVMe disk to write to instead of a card. The Pi Zero and Zero 2W
+paths still work; treat them as bench/development boards, not long-term car installs.
+
+Hardware as deployed: vendor Debian 11, kernel 5.15.147-20-aw2501, root on
+`/dev/nvme0n1p3` (238 G), 160 GiB sparse cam image and 32 GiB music image under
+`/backingfiles`, Wi-Fi 6 on 2.4 + 5 GHz (home + phone-hotspot NetworkManager profiles),
+Tailscale, and a Veepeak BLE adapter on the OBD port.
 
 This file records what works, what does not, and the traps — everything here was
 measured on the hardware. It is written to be reusable on a fresh board.
@@ -101,6 +108,14 @@ Measured on the XPENG: the recorder uses **LUN 0** and ignores LUN 1, while the
 head unit mounts LUN 1 and plays from it — both at once. A host sees two separate
 disks, so the music volume can be filled from a PC while parked.
 
+To fill it over the network instead, sftp albums into `/srv/music-staging` on the
+board (`~/music-staging` for the `stevelea` user is a symlink to it) and run
+`sudo xpeng-music-import` (`tools/xpeng-music-import.sh`). It stops the
+gadget, loop-mounts the image read-write, rsyncs the staging tree into `Music/`,
+then puts the gadget back — the gadget has to go, because a bound gadget and a
+read-write FAT mount are two writers on the same volume. `--dry-run` shows the
+plan without writing; `--force` skips its "is the car writing?" wait.
+
 If the car's recorder ever objects to the second LUN, remove the file and restart
 the gadget — one line, no other change.
 
@@ -112,6 +127,78 @@ than a two-week retention policy; 160 GiB gives ~20 days. Recreate (not grow) th
 image while it is empty — `truncate` + `sfdisk` + `mkfs.vfat -F 32 -n XPENGUSB` +
 `XP_DCIM`/`XP_EMER_DCIM` — and everything else keeps working because the archiver
 addresses it by mount point, not by size.
+
+## Planned: GPS / LTE card
+
+Not installed and not tested yet — recorded here so the constraints are not rediscovered.
+
+- The **M.2 M-key slot is taken by the NVMe root disk**, and this board's M.2 slot and
+  USB 3.0 A-port are mutually exclusive (one at a time). An M.2 LTE modem would mean
+  giving up the SSD, so plan on **USB**: a USB LTE dongle in ECM/RNDIS mode (no vendor
+  kernel modules needed) or a USB GPS receiver.
+- A serial GPS on the 40-pin UART is possible, but the vendor device tree has to expose
+  that UART, and the 40-pin header sits under the case.
+- **Power budget**: the car's USB-A port powers the whole board. LTE modems pull ~2 A
+  peaks; check the port and the 5 V rail before trusting it, and remember the board
+  already sits at 85 °C (see Cooling).
+- **Antenna**: the Metal Case 7264 has three SMA holes for Wi-Fi/Bluetooth/cellular
+  expansion, but cell expansion needs an additional board — decide the module and its
+  antenna routing before cutting anything.
+- **Software**: `xpeng-network-state.sh` keys "home" off the Wi-Fi SSID. An LTE link is a
+  new interface, so the emergency lane's "any network" policy and the normal lane's
+  "home only" gate need revisiting before a modem is part of the path.
+- GPS would most cheaply go out through the existing OBD/MQTT bridge as an MQTT topic for
+  Home Assistant (position/device_tracker), not a second agent.
+
+## Cooling
+
+The A5E has **no fan connector** — the 19 interface positions Radxa documents are the
+Wi-Fi module, antenna, USB-A, HDMI, SPI flash, UBOOT button, LED, PoE header, both GbE
+ports, MIPI DSI/CSI, microSD, M.2, RAM, the SoC, eMMC, the 40-pin header and USB-C. There
+is no fan node in the device tree and no tach/PWM fan controller; Radxa's own thermal
+accessory is the passive [Metal Case 7264](https://docs.radxa.com/en/accessories/heatsink-case/metal-case-7264)
+(heatsink case, "zero fan noise").
+
+Active cooling is still possible two ways: a **5V USB fan in the spare USB 3.0 Type-A
+host port**, or a **2-pin 5V fan wired to the 40-pin header** (pin 2 or 4 = 5V, pin 6 =
+GND), which is what the 30x30x10 5V/0.08A fan sold with some bundles is for. That header
+does expose PWM (`pwmchip0`), so speed control needs an external MOSFET/transistor — the
+fan on 5V/GND runs whenever the board is powered, which here means all the time, since
+the car's port keeps the board alive.
+
+Measured 2026-12-06: SoC junction 69-95 C over 24 h (avg 82), PMIC 82, and the cpufreq
+cooling device clamped to 408 MHz for 92% of uptime. The heat is mostly environmental
+(83 C at 0.14 load overnight), so a heatsink and airflow beat any software change.
+
+## Wi-Fi: switching back to home
+
+NetworkManager's `autoconnect-priority` only chooses between profiles when the device is
+(re)connecting — it does **not** preempt a live connection. A board that drove home on the
+phone's hotspot therefore stays there with the home AP sitting at -40 dBm:
+`xpeng-network-state.sh` reports `wifi`, and the normal lane (policy `home`) skips its NAS
+sync.
+
+`run/xpeng-wifi-home.sh` plus `xpeng-wifi-home.timer` (every 2 min) close that gap: when an
+SSID from `XPENG_HOME_SSID` is in NetworkManager's scan cache at >= 40% it runs
+`nmcli connection up <that profile>`. Already home: one `nmcli` call and exit. Away: silent.
+Only an actual switch (or a failure) is logged. It reads the cache rather than forcing a
+scan because the radio is shared with the BLE OBD link. The repository carries no SSID; the
+operator sets `XPENG_HOME_SSID` (comma-separated list allowed) in
+`/root/teslausb_setup_variables.conf`, the same root-only file the other scripts read.
+
+Verified 2026-12-07: the timer ran 465 times overnight with no failures and made two real
+switches on arrival home (~5 s each); the normal lane then ran with `network=home` and
+archived 117 clips.
+
+Knobs: `XPENG_HOME_SSID` (required), `XPENG_HOME_PROFILE` (defaults to the SSID),
+`XPENG_HOME_MIN_SIGNAL` (40), `XPENG_CONF`.
+
+**Tailscale follows the switch by itself.** The moment `wlan0` came up on the home network,
+`tailscaled` logged `monitor: gateway and self IP changed`, replaced its endpoints (new
+local address, then a fresh STUN address) and stayed `online` — the tailnet identity and
+address do not change with the SSID. SSH over the tailnet survived both switches. The only
+visible hiccup was the control-plane log uploader retrying once (`upload succeeded after
+1 failures and 47s`), which is not the tunnel.
 
 ## Software notes for this image
 

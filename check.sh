@@ -23,6 +23,7 @@ shellcheck --exclude=SC1091 \
            ./run/xpeng-archive.sh \
            ./run/xpeng-network-state.sh \
            ./run/xpeng-lan-pin.sh \
+           ./run/xpeng-wifi-home.sh \
            ./tools/obd-mqtt/xpeng-bt-leonly.sh \
            ./run/xpeng-cam-mount.sh \
            ./run/xpeng-tz-kernel.sh \
@@ -32,4 +33,5 @@ shellcheck --exclude=SC1091 \
            ./tools/xpeng-prepare-boot.sh \
            ./tools/xpeng-drive-inventory.sh \
            ./tools/xpeng-gadget-test.sh \
-           ./tools/xpeng-install-units.sh
+           ./tools/xpeng-install-units.sh \
+           ./tools/xpeng-music-import.sh

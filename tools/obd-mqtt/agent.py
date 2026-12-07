@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import signal
 import subprocess
 import time
@@ -29,7 +30,13 @@ from typing import Any, Iterator
 import paho.mqtt.client as mqtt
 
 from xpeng_obd.const import SLOW_COMMAND_TIMEOUT
-from xpeng_obd.elm import Elm327, ElmDisconnected, ElmError, ElmNotFound
+from xpeng_obd.elm import (
+    Elm327,
+    ElmDisconnected,
+    ElmError,
+    ElmNotFound,
+    patch_dbus_fast_disconnect,
+)
 from xpeng_obd.archiver import ArchiverBridge
 from xpeng_obd.model import COMMANDS_BY_KEY, PIDS_BY_KEY, OdbCommand, OdbPid
 
@@ -46,6 +53,30 @@ CELL_MAX_V = 5.0
 MODULE_MIN_C = -20.0
 MODULE_MAX_C = 90.0
 MAX_CONSECUTIVE_FAILURES = 4
+
+# bleak/dbus-fast on the A5E leaks a system-bus connection in some connect and
+# disconnect paths (see patch_dbus_fast_disconnect in xpeng_obd/elm.py). The
+# fixes in elm.py cover the leaks we could reproduce, but a leak we cannot
+# reproduce bounds nothing: root's D-Bus limit is 256 connections, and when it
+# is hit `nmcli` and every other root bus client start failing with
+# LimitsExceeded. A healthy agent sits at ~10 sockets, so 96 is far above noise
+# and far below the limit: exit and let systemd restart us long before then.
+MAX_SOCKETS = 96
+
+
+def _socket_count() -> int:
+    """Return the number of open sockets in this process."""
+    total = 0
+    try:
+        for entry in os.listdir("/proc/self/fd"):
+            try:
+                if os.readlink(f"/proc/self/fd/{entry}").startswith("socket:"):
+                    total += 1
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    return total
 
 PACK_USABLE_KWH = 87.5
 
@@ -509,6 +540,15 @@ class Agent:
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
+            sockets = _socket_count()
+            if sockets > MAX_SOCKETS:
+                _LOGGER.error(
+                    "%d open sockets (limit %d): a BLE/D-Bus connection is leaking; "
+                    "exiting so systemd restarts us before root's D-Bus limit is hit",
+                    sockets,
+                    MAX_SOCKETS,
+                )
+                raise SystemExit(3)
             if self.cfg.only_away and self.current_ssid() == self.cfg.home_ssid:
                 # Home: the HA integration owns the adapter. Release it, say so,
                 # and look again in a minute.
@@ -559,6 +599,7 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = Config.load(args.config)
+    patch_dbus_fast_disconnect()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else getattr(logging, cfg.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(message)s",
