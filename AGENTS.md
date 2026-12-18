@@ -143,6 +143,7 @@ hardware verdicts.
 - **A gadget stop/start is not free**: the car re-enumerated by itself after one (verified
   2026-12-06, recorder resumed within seconds), but the drive is away for the whole copy
   plus the fsync — ~50 s for 928 MB — not "a few seconds".
+- **Drive deletion currently fails on the A5E**: `xpeng-archive.sh` runs `rm` against the read-only `/mnt/cam` mount, so every clip older than `XPENG_DRIVE_RETENTION_DAYS` logs `could not delete ... Read-only file system`. Normal clips are rotated by the car; emergency clips accumulate. Fixing it needs stop-gadget → rw-mount → delete → unmount → restart-gadget (and a real idle signal — `XPENG_REQUIRE_IDLE_FOR_DELETE=1` is set on the A5E). `xpeng-fsck.service` does exist now (installed by `tools/xpeng-install-units.sh`) and repairs the dirty FAT before the gadget binds.
 - **Root's D-Bus connections can be exhausted by a leaking client.** The limit is 256 per
   user (compiled into dbus-daemon; commented out in `/usr/share/dbus-1/system.conf`).
   When it is hit, `nmcli` and other root bus clients fail with `LimitsExceeded`, while

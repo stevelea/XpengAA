@@ -1,8 +1,9 @@
 #!/bin/bash -eu
 #
-# xpeng-install-units.sh - install the three boot units the XPENG lanes need
+# xpeng-install-units.sh - install the boot units the XPENG lanes need
 # that the upstream installer does not create:
 #
+#   xpeng-fsck.service    repair a dirty FAT on cam_disk.bin before the gadget binds
 #   xpeng-gadget.service  bind cam_disk.bin to the car's port at boot
 #   xpeng-cam.service     a read-only loop mount of the same image at /mnt/cam
 #   xpeng-tz.service      push the system timezone into the kernel (sys_tz)
@@ -29,13 +30,32 @@ REPO="$(dirname "$HERE")"
 
 install -m 755 "$REPO/run/xpeng-tz-kernel.sh" /usr/local/sbin/xpeng-tz-kernel
 install -m 755 "$REPO/run/xpeng-cam-mount.sh" /usr/local/sbin/xpeng-cam-mount
+install -m 755 "$REPO/run/xpeng-fsck.sh" /usr/local/sbin/xpeng-fsck
 install -m 755 "$REPO/run/xpeng-wifi-home.sh" /usr/local/bin/xpeng-wifi-home
 log "scripts installed in /usr/local/sbin and /usr/local/bin"
+
+cat > /etc/systemd/system/xpeng-fsck.service <<'UNIT'
+[Unit]
+Description=XPENGUSB: repair a dirty FAT on the drive image before the gadget binds
+After=local-fs.target
+Before=xpeng-gadget.service xpeng-cam.service
+ConditionPathExists=/backingfiles/cam_disk.bin
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/xpeng-fsck
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target
+UNIT
 
 cat > /etc/systemd/system/xpeng-gadget.service <<'UNIT'
 [Unit]
 Description=XPENGUSB: present cam_disk.bin to the car's USB-C port
-After=local-fs.target
+After=local-fs.target xpeng-fsck.service
+Wants=xpeng-fsck.service
 Before=xpeng-cam.service
 ConditionPathExists=/backingfiles/cam_disk.bin
 
@@ -122,6 +142,6 @@ Wants=xpeng-cam.service xpeng-tz.service
 UNIT
 
 systemctl daemon-reload
-systemctl enable xpeng-gadget.service xpeng-cam.service xpeng-tz.service xpeng-wifi-home.timer >/dev/null 2>&1 || true
+systemctl enable xpeng-fsck.service xpeng-gadget.service xpeng-cam.service xpeng-tz.service xpeng-wifi-home.timer >/dev/null 2>&1 || true
 log "units installed and enabled"
-log "start them with: systemctl start xpeng-gadget xpeng-cam xpeng-tz xpeng-wifi-home.timer"
+log "start them with: systemctl start xpeng-fsck xpeng-gadget xpeng-cam xpeng-tz xpeng-wifi-home.timer"

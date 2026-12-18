@@ -99,6 +99,7 @@ install -m 755 "$REPO/run/waitforidle" /usr/local/bin/waitforidle
 install -m 755 "$REPO/run/xpeng-loop.sh" "$REPO/run/xpeng-archive.sh" \
                "$REPO/run/xpeng-network-state.sh" /usr/local/bin/
 [ -f "$REPO/run/xpeng-cam-mount.sh" ] && install -m 755 "$REPO/run/xpeng-cam-mount.sh" /usr/local/sbin/xpeng-cam-mount
+[ -f "$REPO/run/xpeng-fsck.sh" ] && install -m 755 "$REPO/run/xpeng-fsck.sh" /usr/local/sbin/xpeng-fsck
 
 # --- 5. config ----------------------------------------------------------------
 if [ -e "$CONF" ]; then
@@ -161,7 +162,7 @@ UNIT
 systemctl daemon-reload
 systemctl enable xpeng-loop.service > /dev/null 2>&1 || true
 log "starting"
-systemctl start xpeng-tz.service xpeng-gadget.service xpeng-cam.service xpeng-loop.service || true
+systemctl start xpeng-fsck.service xpeng-tz.service xpeng-gadget.service xpeng-cam.service xpeng-loop.service || true
 
 log "done. gadget state: $(cat "/sys/class/udc/$udc/state" 2>/dev/null || echo unknown)"
 log "logs: journalctl -u xpeng-loop -f"

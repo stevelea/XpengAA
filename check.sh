@@ -26,6 +26,7 @@ shellcheck --exclude=SC1091 \
            ./run/xpeng-wifi-home.sh \
            ./tools/obd-mqtt/xpeng-bt-leonly.sh \
            ./run/xpeng-cam-mount.sh \
+           ./run/xpeng-fsck.sh \
            ./run/xpeng-tz-kernel.sh \
            ./setup/armbian/install-xpeng.sh \
            ./tests/xpeng-test.sh \
