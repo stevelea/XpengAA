@@ -49,7 +49,7 @@ sudo bash install.sh      # on the Pi
 
 ## Pages
 
-Pages: `/`, `/settings`, `/wifi`, `/obd`, `/obd-stats`, `/mqtt`, `/services`, `/perf`.
+Pages: `/`, `/clips`, `/settings`, `/wifi`, `/obd`, `/obd-stats`, `/mqtt`, `/services`, `/perf`.
 
 - `/` - **status**: archiver state and the counts from
   `/var/lib/xpeng/status.json` (written by every lane run), card and NAS usage,
@@ -60,6 +60,17 @@ Pages: `/`, `/settings`, `/wifi`, `/obd`, `/obd-stats`, `/mqtt`, `/services`, `/
   broker with the agent's credentials, then read the retained
   `xpeng/obd/available` and `xpeng/archiver/available`) and **Tailscale**
   (`tailscale status --json`: backend state and the node's address).
+- `/clips` - a lite local dashcam viewer: scans the clip folders under
+  `XPENG_CLIP_ROOTS` (default `/mnt/cam`, the read-only mount of the car's drive
+  image), groups front + 360 files by recording minute and day, lists newest first
+  with lane (normal / emergency / xguard) and size, and plays or downloads a clip.
+  The video endpoint supports HTTP Range (seek, Safari) and streams in chunks with
+  Basic auth; clip ids are hashes looked up in the internal scan cache, so no path
+  from the URL is ever opened. The page cache refreshes every
+  `XPENG_CLIP_CACHE_SECONDS` (15 s) or via `?refresh=1`. No thumbnails, no map and
+  no transcoding: the board has no ffmpeg, so clips are served as-is (HEVC plays
+  in Safari and HEVC-capable browsers; otherwise download). This is deliberately
+  much smaller than the full NAS viewer.
 - `/settings` - the whitelisted `XPENG_*` keys (unchanged behaviour).
 - `/wifi` - list the configured networks, scan for networks in range, and add one
   (SSID, PSK, priority, hidden). It drives whichever stack the board runs: with

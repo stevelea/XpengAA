@@ -3,6 +3,7 @@
 
 Pages:
   /           status   - what the archiver is doing right now, and board health
+  /clips      clips    - play and download the clips on the local drive image
   /settings   settings - the whitelisted XPENG_* keys
   /wifi       wifi     - list, scan and add Wi-Fi networks
   /obd        obd      - the BLE adapter (scan, select, pair)
@@ -22,6 +23,7 @@ Run:  XPENG_SETTINGS_CONF=/root/teslausb_setup_variables.conf python3 xpeng-sett
 Auth: HTTP Basic; credentials in /etc/xpeng-settings.env (mode 600).
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -50,6 +52,12 @@ OBD_CONF = os.environ.get("XPENG_OBD_CONF", "/etc/xpeng-obd.conf")
 OBD_SERVICE = "xpeng-obd"
 OBD_STATS = os.environ.get("XPENG_OBD_STATS_FILE", "/var/lib/xpeng/obd-stats.json")
 SETTINGS_SERVICE = "xpeng-settings"
+# Local clip viewer: roots are colon-separated. /mnt/cam is the read-only mount
+# of the car's drive image, so these are the files the car has not yet archived
+# or the last two weeks it still keeps. The NAS archive is not mounted away from
+# home; add /mnt/archive here only if you want the board to serve CIFS video.
+CLIP_ROOTS = [p for p in os.environ.get("XPENG_CLIP_ROOTS", "/mnt/cam").split(":") if p]
+CLIP_CACHE_SECONDS = int(os.environ.get("XPENG_CLIP_CACHE_SECONDS", "15"))
 
 # key -> (kind, label, help).  'choice' and 'int' are validated strictly.
 FIELDS = [
@@ -140,9 +148,9 @@ def run(cmd, timeout=15):
 
 def shell_page(title, active, body, message="", error=""):
     nav = ""
-    for href, label in (("/", "Status"), ("/settings", "Settings"), ("/wifi", "Wi-Fi"),
-                        ("/obd", "OBD"), ("/obd-stats", "OBD stats"), ("/mqtt", "MQTT"),
-                        ("/services", "Services"), ("/perf", "Perf")):
+    for href, label in (("/", "Status"), ("/clips", "Clips"), ("/settings", "Settings"),
+                        ("/wifi", "Wi-Fi"), ("/obd", "OBD"), ("/obd-stats", "OBD stats"),
+                        ("/mqtt", "MQTT"), ("/services", "Services"), ("/perf", "Perf")):
         cls = ' class="on"' if href == active else ""
         nav += '<a href="%s"%s>%s</a>' % (href, cls, label)
     note = ""
@@ -1331,6 +1339,254 @@ def ble_controller():
 
 
 # ---------------------------------------------------------------------------
+# local clips (lite viewer)
+# ---------------------------------------------------------------------------
+
+# Same stamp the big viewer uses: 14-17 digits (YYYYMMDDHHMMSS + optional ms)
+# after a non-digit, then _<view>.mp4.  EMER names have a prefix with brackets,
+# the regex still matches the trailing stamp.
+CLIP_STAMP = re.compile(r"[^0-9]([0-9]{14,17})_([A-Za-z0-9_]+)\.mp4$", re.IGNORECASE)
+_clip_cache = {"ts": 0.0, "clips": [], "by_id": {}}
+_clip_lock = threading.Lock()
+
+
+def _clip_lane(path_parts):
+    names = [part.upper() for part in path_parts]
+    if "XP_EMER_DCIM" in names:
+        return "emergency"
+    if any("GUARD" in name for name in names):
+        return "xguard"
+    return "normal"
+
+
+def _scan_local_clips():
+    clips = []
+    for root in CLIP_ROOTS:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".")
+                           and d not in ("LOST.DIR", "System Volume Information")]
+            parts = os.path.relpath(dirpath, root).split(os.sep)
+            lane = _clip_lane(parts)
+            for name in filenames:
+                if not name.lower().endswith(".mp4"):
+                    continue
+                m = CLIP_STAMP.search(name)
+                if not m:
+                    continue
+                try:
+                    dt = time.strptime(m.group(1)[:14], "%Y%m%d%H%M%S")
+                except ValueError:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                rel = os.path.relpath(path, root)
+                clips.append({
+                    "id": hashlib.sha1((root + "\0" + rel).encode("utf-8")).hexdigest()[:16],
+                    "path": path,
+                    "root": root,
+                    "rel": rel,
+                    "name": name,
+                    "ts": time.mktime(dt),
+                    "day": "%04d-%02d-%02d" % (dt.tm_year, dt.tm_mon, dt.tm_mday),
+                    "time": "%02d:%02d:%02d" % (dt.tm_hour, dt.tm_min, dt.tm_sec),
+                    "kind": lane,
+                    "view": m.group(2).lower(),
+                    "bytes": size,
+                })
+    clips.sort(key=lambda c: c["ts"], reverse=True)
+    return clips
+
+
+def local_clips(force=False):
+    with _clip_lock:
+        now = time.time()
+        if (not force and _clip_cache["ts"]
+                and now - _clip_cache["ts"] < CLIP_CACHE_SECONDS):
+            return _clip_cache
+        clips = _scan_local_clips()
+        _clip_cache.update(ts=now, clips=clips,
+                           by_id={c["id"]: c for c in clips})
+        return _clip_cache
+
+
+def _clip_groups(clips, day):
+    """One entry per recording minute: the front and 360 files together."""
+    groups = {}
+    for clip in clips:
+        if clip["day"] != day:
+            continue
+        key = (clip["ts"], clip["kind"])
+        entry = groups.get(key)
+        if entry is None:
+            entry = groups[key] = {"ts": clip["ts"], "time": clip["time"],
+                                   "kind": clip["kind"], "views": {}}
+        entry["views"][clip["view"]] = clip
+    return sorted(groups.values(), key=lambda item: item["ts"], reverse=True)
+
+
+def _view_label(view):
+    if view == "front_and_360":
+        return "360"
+    return view or "video"
+
+
+def _human_size(value):
+    if value is None:
+        return "?"
+    if value >= 1e9:
+        return "%.2f GB" % (value / 1e9)
+    if value >= 1e6:
+        return "%.1f MB" % (value / 1e6)
+    return "%.0f kB" % (value / 1e3)
+
+
+def clips_page(query=""):
+    params = parse_qs(query)
+    force = (params.get("refresh") or [""])[0] == "1"
+    data = local_clips(force=force)
+    clips = data["clips"]
+    days = {}
+    for clip in clips:
+        entry = days.setdefault(clip["day"], {"clips": 0, "bytes": 0})
+        entry["clips"] += 1
+        entry["bytes"] += clip["bytes"]
+    day = (params.get("day") or [None])[0]
+    if day not in days:
+        day = max(days) if days else None
+
+    roots = ", ".join("%s%s" % (root, "" if os.path.isdir(root) else " (missing)")
+                      for root in CLIP_ROOTS) or "none configured"
+    total = sum(c["bytes"] for c in clips)
+    age = human_age(data["ts"]) if data["ts"] else "never"
+    rows = [
+        '<tr><th>Local roots<div class="k">XPENG_CLIP_ROOTS</div></th>'
+        '<td class="v">%s</td></tr>' % esc(roots),
+        '<tr><th>Local clips</th><td class="v">%d clip(s), %s '
+        '<span class="h">(cache: %s &middot; <a href="/clips?refresh=1">refresh</a>)</span></td></tr>'
+        % (len(clips), esc(_human_size(total)), esc(age)),
+    ]
+
+    if not clips:
+        body = ('<p class="sub">No local clips found. The card drive image is mounted '
+                'read-only at <span class="k">/mnt/cam</span> by the archiver; if it is '
+                'not mounted or the car holds it, there is nothing to show here. '
+                'The NAS archive viewer is separate.</p><table>%s</table>' % "".join(rows))
+        return shell_page("Clips", "/clips", body)
+
+    day_nav = " ".join(
+        '<a href="/clips?day=%s"%s>%s <span class="h">%d</span></a>'
+        % (esc(d), ' style="color:#fff;border-bottom:1px solid #7fb3e8"' if d == day else "",
+           esc(d), days[d]["clips"])
+        for d in sorted(days, reverse=True))
+    rows.append('<tr><th>Days<div class="k">%d day(s)</div></th><td class="v">%s</td></tr>'
+                % (len(days), day_nav))
+
+    entries = _clip_groups(clips, day) if day else []
+    clip_rows = []
+    for entry in entries:
+        links = []
+        for view in sorted(entry["views"]):
+            clip = entry["views"][view]
+            links.append(
+                '<a href="/clips/play?id=%s">%s</a> <span class="h">%s</span>'
+                % (esc(clip["id"]), esc(_view_label(view)), esc(_human_size(clip["bytes"]))))
+        kind = entry["kind"]
+        badge = ('<span class="bad">emergency</span>' if kind == "emergency"
+                 else ('<span class="warn">xguard</span>' if kind == "xguard"
+                       else '<span class="h">normal</span>'))
+        clip_rows.append(
+            '<tr><td class="v">%s</td><td>%s</td><td class="v">%s</td></tr>'
+            % (esc(entry["time"]), badge, " &nbsp; ".join(links)))
+    clip_table = ('<table><tr><th>Time</th><th>Lane</th><th>Views</th></tr>%s</table>'
+                  % "".join(clip_rows))
+    body = ('<p class="sub">Clips on the board\'s local drive image, newest first. '
+            'Click a view to play it in the browser. These are the files the car still '
+            'has not aged out; the full trip/map/thumbnail viewer is on the NAS.</p>'
+            '<table>%s</table>'
+            '<h2>%s</h2>%s'
+            '<div class="h">Clips are HEVC/H.265: Safari and browsers with HEVC decode '
+            'play them; otherwise download and open in VLC/QuickTime.</div>'
+            % ("".join(rows), esc(day or "clips"), clip_table))
+    return shell_page("Clips", "/clips", body)
+
+
+def clip_play_page(clip_id):
+    data = local_clips()
+    clip = data["by_id"].get(clip_id)
+    if clip is None:
+        data = local_clips(force=True)
+        clip = data["by_id"].get(clip_id)
+    if clip is None:
+        return shell_page("Clip", "/clips",
+                          '<p class="sub">Clip not found - it may have been removed '
+                          'from the drive.</p>')
+    clips = data["clips"]
+    entries = _clip_groups(clips, clip["day"])
+    current_idx = None
+    current = None
+    for index, entry in enumerate(entries):
+        if any(c["id"] == clip_id for c in entry["views"].values()):
+            current_idx, current = index, entry
+            break
+    siblings = current["views"] if current else {clip["view"]: clip}
+    view_links = []
+    for view in sorted(siblings):
+        sibling = siblings[view]
+        label = _view_label(view)
+        if sibling["id"] == clip_id:
+            view_links.append('<span class="k">%s (playing)</span>' % esc(label))
+        else:
+            view_links.append('<a href="/clips/play?id=%s">%s</a>'
+                              % (esc(sibling["id"]), esc(label)))
+
+    def link_to(entry):
+        if not entry:
+            return ""
+        picked = entry["views"].get("front") or next(iter(entry["views"].values()))
+        return picked
+
+    prev_link = next_link = ""
+    if current_idx is not None:
+        if current_idx > 0:
+            newer = link_to(entries[current_idx - 1])
+            prev_link = '<a href="/clips/play?id=%s">&larr; newer (%s)</a>' % (
+                esc(newer["id"]), esc(newer["time"]))
+        if current_idx + 1 < len(entries):
+            older = link_to(entries[current_idx + 1])
+            next_link = '<a href="/clips/play?id=%s">older (%s) &rarr;</a>' % (
+                esc(older["id"]), esc(older["time"]))
+
+    rows = [
+        '<tr><th>Recorded</th><td class="v">%s %s</td></tr>'
+        % (esc(clip["day"]), esc(clip["time"])),
+        '<tr><th>Lane / view</th><td class="v">%s / %s</td></tr>'
+        % (esc(clip["kind"]), esc(_view_label(clip["view"]))),
+        '<tr><th>Size</th><td class="v">%s</td></tr>' % esc(_human_size(clip["bytes"])),
+        '<tr><th>File</th><td class="v">%s<br><span class="k">%s</span></td></tr>'
+        % (esc(clip["name"]), esc(clip["rel"])),
+        '<tr><th>Views</th><td class="v">%s</td></tr>' % " &nbsp; ".join(view_links),
+    ]
+    body = (
+        '<video controls autoplay playsinline preload="metadata" '
+        'style="width:100%%;max-height:75vh;background:#000;border-radius:6px" '
+        'src="/clips/video?id=%s"></video>'
+        '<p><a href="/clips?day=%s">&larr; all clips for %s</a> &nbsp; '
+        '<a href="/clips/video?id=%s&amp;download=1">Download</a> &nbsp; %s %s</p>'
+        '<table>%s</table>'
+        '<div class="h">Clips are HEVC/H.265. Safari and browsers with HEVC decode play '
+        'them; if this does not start, use Download and open it in VLC/QuickTime.</div>'
+        % (esc(clip["id"]), esc(clip["day"]), esc(clip["day"]), esc(clip["id"]),
+           prev_link, next_link, "".join(rows)))
+    return shell_page("Clip", "/clips", body)
+
+
+# ---------------------------------------------------------------------------
 # performance
 # ---------------------------------------------------------------------------
 
@@ -1579,6 +1835,65 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def respond_clip(self, clip, download=False):
+        """Stream a local clip with HTTP Range support (seek and Safari)."""
+        path = clip["path"]
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return self.respond(shell_page("Not found", "/clips",
+                                           '<p class="sub">Clip missing from the drive.</p>'), 404)
+        rng = self.headers.get("Range", "")
+        start, end, status = 0, size - 1, 200
+        if rng:
+            try:
+                unit, _, spec = rng.partition("=")
+                start_s, _, end_s = spec.partition("-")
+                if unit.strip() != "bytes" or not spec:
+                    raise ValueError
+                if start_s == "":
+                    suffix = int(end_s)
+                    if suffix <= 0:
+                        raise ValueError
+                    start = max(0, size - suffix)
+                else:
+                    start = int(start_s)
+                    if end_s:
+                        end = min(int(end_s), size - 1)
+                if start < 0 or start > end or start >= size:
+                    raise ValueError
+                status = 206
+            except ValueError:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        if download:
+            safe = clip["name"].replace('"', "_").replace("\r", "").replace("\n", "")
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % safe)
+        if status == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                left = length
+                while left > 0:
+                    chunk = fh.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_GET(self):
         if not self.authorised():
             return self.need_auth()
@@ -1599,6 +1914,23 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(mqtt_page(obd_conf_values()))
         elif path == "/services":
             self.respond(services_page())
+        elif path == "/clips":
+            self.respond(clips_page(query))
+        elif path == "/clips/play":
+            params = parse_qs(query)
+            self.respond(clip_play_page((params.get("id") or [""])[0]))
+        elif path == "/clips/video":
+            params = parse_qs(query)
+            clip_id = (params.get("id") or [""])[0]
+            data = local_clips()
+            clip = data["by_id"].get(clip_id)
+            if clip is None:
+                clip = local_clips(force=True)["by_id"].get(clip_id)
+            if clip is None:
+                self.respond(shell_page("Not found", "/clips",
+                                        '<p class="sub">No such clip.</p>'), 404)
+            else:
+                self.respond_clip(clip, download=(params.get("download") or [""])[0] == "1")
         else:
             self.respond(shell_page("Not found", "", '<p class="sub">No such page.</p>'), 404)
 
