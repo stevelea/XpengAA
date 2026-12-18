@@ -49,6 +49,8 @@ sudo bash install.sh      # on the Pi
 
 ## Pages
 
+Pages: `/`, `/settings`, `/wifi`, `/obd`, `/obd-stats`, `/mqtt`, `/services`, `/perf`.
+
 - `/` - **status**: archiver state and the counts from
   `/var/lib/xpeng/status.json` (written by every lane run), card and NAS usage,
   whether the drive image is mounted read-only, the SSID and address, UDC state,
@@ -77,6 +79,24 @@ sudo bash install.sh      # on the Pi
   `xpeng-obd`; Pair runs `bluetoothctl pair` + `trust` (ELM327 adapters often
   refuse pairing - bleak connects without it, so Use is usually enough).
   MAC addresses are validated before anything is written.
+- `/mqtt` - the OBD agent's broker configuration: `MQTT_HOST` + `MQTT_ALT_HOST`
+  (either may be comma-separated; the agent rotates through them), port, user,
+  password (blank keeps the saved one), client id, topic/discovery prefixes,
+  polling intervals, per-cell toggle and away-only mode. Saving rewrites only those
+  keys in `/etc/xpeng-obd.conf` (mode 600, comments preserved) and restarts
+  `xpeng-obd`. The page also probes the broker with the agent's credentials and
+  shows the retained OBD/archiver availability.
+- `/obd-stats` - SoC (BMS/VCU/preferred), SoH (BMS and from usable energy), pack
+  voltage/current/power, cell min/max/delta/average, lowest/highest cell, module
+  temperatures, pack temperatures, odometer, 12 V and capacity counters, plus a
+  coloured grid of every reported cell voltage. Reads
+  `/var/lib/xpeng/obd-stats.json`, written by the OBD agent after each cycle, so it
+  works without MQTT. Stale/offline snapshots keep their last values and show why.
+- `/services` - restart `xpeng-obd`, `xpeng-loop`, `xpeng-gadget`, `xpeng-settings`,
+  `tailscaled`, `bluetooth`, `NetworkManager` or `wpa_supplicant@wlan0`, or reboot
+  the host. Only the allow-listed unit names are accepted (no arbitrary command);
+  restarts of this page and the reboot are scheduled with `systemd-run` so the
+  HTTP reply is sent before the board goes away.
 - `/perf` - performance: live load/memory/swap/temperature/uptime, the top five
   processes by CPU and by memory, and a rolling history the page keeps itself -
   one sample every 60 s, 1440 kept (24 h) in `/var/lib/xpeng/perf-history.json`,

@@ -111,9 +111,20 @@ integration showed; values are filtered to 1–5 V, so padding never publishes.
 * **A cycle is 35 commands in ~9 s**, so `FAST_INTERVAL=30` is comfortable on a
   Zero W. Do not push it below ~20 s while the archiver is copying.
 * **MQTT auth**: `rc=5 not authorised` means the broker needs `MQTT_USER`/`MQTT_PASS`
-  (HA's Mosquitto add-on). The agent now exits with a clear message instead of
-  silently publishing nowhere. The `mqtt` user on this broker also has an ACL that
+  (HA's Mosquitto add-on). The refusal is logged and retried on `RETRY_INTERVAL`
+  instead of exiting, so fixing the config on the settings page brings the bridge
+  back without a manual restart. The `mqtt` user on this broker also has an ACL that
   permits `xpeng/obd/#` and `homeassistant/sensor/+/config` but not `#`.
+* **Broker address failover**: `MQTT_HOST` and `MQTT_ALT_HOST` each accept a
+  comma-separated list. The agent tries them in order and rotates to the next
+  address when a connection fails or is lost. This is what makes the bridge survive
+  the drive between home Wi-Fi (LAN broker address) and the car hotspot (tailnet
+  broker address) - a LAN IP away from home answers "No route to host".
+* **Latest values cache**: after each successful cycle the agent writes the decoded
+  values, cell voltages and module temperatures to `OBD_STATS_FILE`
+  (`/var/lib/xpeng/obd-stats.json` by default). The settings page's `/obd-stats`
+  reads it directly, so SoC/SoH/cells are visible even while MQTT is offline. An
+  offline cycle keeps the last snapshot and only marks it stale with the reason.
 * The Pi's Bluetooth and Wi-Fi share one chip. Wide-open archiving over Wi-Fi
   slows the BLE reads but does not break them.
 * **D-Bus connections leaked, and that silently broke `nmcli` (found 2026-12-06).**

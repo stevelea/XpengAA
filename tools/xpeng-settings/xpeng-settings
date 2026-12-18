@@ -5,6 +5,11 @@ Pages:
   /           status   - what the archiver is doing right now, and board health
   /settings   settings - the whitelisted XPENG_* keys
   /wifi       wifi     - list, scan and add Wi-Fi networks
+  /obd        obd      - the BLE adapter (scan, select, pair)
+  /obd-stats  stats    - SoC, SoH, cell voltages from the OBD agent's cache
+  /mqtt       mqtt     - broker address, credentials and polling config
+  /services   services - restart individual services or reboot the host
+  /perf       perf     - load, memory, temperature and a rolling history
 
 Deliberately tiny and dependency-free (stdlib only). It edits a whitelist of
 keys in /root/teslausb_setup_variables.conf and a controlled subset of
@@ -43,6 +48,8 @@ WPA_CONF = os.environ.get("XPENG_WPA_CONF",
 WIFI_IFACE = os.environ.get("XPENG_WIFI_IFACE", "wlan0")
 OBD_CONF = os.environ.get("XPENG_OBD_CONF", "/etc/xpeng-obd.conf")
 OBD_SERVICE = "xpeng-obd"
+OBD_STATS = os.environ.get("XPENG_OBD_STATS_FILE", "/var/lib/xpeng/obd-stats.json")
+SETTINGS_SERVICE = "xpeng-settings"
 
 # key -> (kind, label, help).  'choice' and 'int' are validated strictly.
 FIELDS = [
@@ -109,6 +116,11 @@ STYLE = """
  button.alt{background:#333}
  .msg{background:#243b2b;border:1px solid #2f5a3c;color:#cfc;padding:8px 12px;border-radius:6px;margin-bottom:14px}
  .err{background:#3b2424;border:1px solid #5a2f2f;color:#fcc;padding:8px 12px;border-radius:6px;margin-bottom:14px}
+ .cells{display:grid;grid-template-columns:repeat(auto-fill,minmax(82px,1fr));gap:4px;margin-top:8px}
+ .cell{background:#1b1b1b;border:1px solid #262626;border-radius:4px;padding:4px 6px;font:12px ui-monospace,monospace;color:#888}
+ .cell b{display:block;color:#eee;font-weight:500}
+ .cell.low{border-color:#a55} .cell.low b{color:#f99}
+ .cell.high{border-color:#5a5} .cell.high b{color:#9f9}
 """
 
 
@@ -129,7 +141,8 @@ def run(cmd, timeout=15):
 def shell_page(title, active, body, message="", error=""):
     nav = ""
     for href, label in (("/", "Status"), ("/settings", "Settings"), ("/wifi", "Wi-Fi"),
-                        ("/obd", "OBD"), ("/perf", "Perf")):
+                        ("/obd", "OBD"), ("/obd-stats", "OBD stats"), ("/mqtt", "MQTT"),
+                        ("/services", "Services"), ("/perf", "Perf")):
         cls = ' class="on"' if href == active else ""
         nav += '<a href="%s"%s>%s</a>' % (href, cls, label)
     note = ""
@@ -276,15 +289,26 @@ def bluetooth_status():
             "agent": obd_service()}
 
 
+def mqtt_hosts(conf):
+    """Broker addresses from MQTT_HOST and MQTT_ALT_HOST, in priority order."""
+    hosts = []
+    for item in (conf.get("MQTT_HOST", ""), conf.get("MQTT_ALT_HOST", "")):
+        for part in (item or "").split(","):
+            part = part.strip()
+            if part and part not in hosts:
+                hosts.append(part)
+    return hosts
+
+
 def mqtt_status():
     """Actually talk to the broker: connect, then read the retained availability."""
     conf = obd_conf_values()
-    host = conf.get("MQTT_HOST", "")
+    hosts = mqtt_hosts(conf)
     try:
         port = int(conf.get("MQTT_PORT", "1883"))
     except ValueError:
         port = 1883
-    if not host:
+    if not hosts:
         return {"connected": None, "note": "MQTT_HOST not configured"}
     try:
         import paho.mqtt.client as paho
@@ -293,43 +317,61 @@ def mqtt_status():
     topics = ["xpeng/obd/available"]
     prefix = conf.get("ARCHIVE_TOPIC_PREFIX", "xpeng/archiver")
     topics.append("%s/available" % prefix)
-    seen = {}
-    result = {"connected": False, "note": ""}
+    last = {"connected": False, "note": "", "host": "%s:%d" % (hosts[0], port)}
+    for host in hosts:
+        seen = {}
+        state = {"connected": None, "note": ""}
 
-    def on_connect(client, userdata, flags, rc, *args):
-        result["connected"] = rc == 0
-        if rc != 0:
-            result["note"] = "rc=%s" % rc
-        for topic in topics:
-            client.subscribe(topic)
+        def on_connect(client, userdata, flags, rc, *args):
+            code = getattr(rc, "value", rc)
+            state["connected"] = code == 0
+            if code != 0:
+                state["note"] = "rc=%s" % code
+            for topic in topics:
+                client.subscribe(topic)
 
-    def on_message(client, userdata, msg):
-        seen[msg.topic] = msg.payload.decode("utf-8", "replace")[:40]
+        def on_message(client, userdata, msg):
+            seen[msg.topic] = msg.payload.decode("utf-8", "replace")[:40]
 
-    client = paho.Client(client_id="xpeng-settings-%s" % secrets.token_hex(3))
-    client.on_connect = on_connect
-    client.on_message = on_message
-    user, password = conf.get("MQTT_USER", ""), conf.get("MQTT_PASS", "")
-    if user:
-        client.username_pw_set(user, password or None)
-    try:
-        client.connect(host, port, 3)
-        client.loop_start()
-        deadline = time.time() + 3.0
-        while time.time() < deadline and not seen:
-            time.sleep(0.1)
-    except Exception as exc:
-        result["note"] = str(exc)[:60]
-    finally:
+        client = paho.Client(client_id="xpeng-settings-%s" % secrets.token_hex(3))
+        client.on_connect = on_connect
+        client.on_message = on_message
+        user, password = conf.get("MQTT_USER", ""), conf.get("MQTT_PASS", "")
+        if user:
+            client.username_pw_set(user, password or None)
         try:
-            client.loop_stop()
-            client.disconnect()
+            try:
+                client.connect_timeout = 3.0
+            except (AttributeError, ValueError, RuntimeError):
+                client._connect_timeout = 3.0
         except Exception:
             pass
-    result["host"] = "%s:%d" % (host, port)
-    result["obd"] = seen.get("xpeng/obd/available")
-    result["archiver"] = seen.get("%s/available" % prefix)
-    return result
+        try:
+            client.connect(host, port, 10)
+            client.loop_start()
+            deadline = time.time() + 3.0
+            while time.time() < deadline and state["connected"] is None:
+                time.sleep(0.1)
+            if state["connected"]:
+                deadline = time.time() + 1.5
+                while time.time() < deadline and len(seen) < len(topics):
+                    time.sleep(0.1)
+        except Exception as exc:
+            state["note"] = str(exc)[:80]
+        finally:
+            try:
+                client.loop_stop()
+                client.disconnect()
+            except Exception:
+                pass
+        if state["connected"]:
+            return {"connected": True, "note": "",
+                    "host": "%s:%d" % (host, port),
+                    "obd": seen.get("xpeng/obd/available"),
+                    "archiver": seen.get("%s/available" % prefix)}
+        last = {"connected": False, "note": state["note"] or last["note"],
+                "host": "%s:%d" % (host, port)}
+    return last
 
 
 def tailscale_status():
@@ -765,6 +807,395 @@ not force a switch, so the current link is not disturbed.</p>
 
 
 # ---------------------------------------------------------------------------
+# mqtt configuration
+# ---------------------------------------------------------------------------
+
+MQTT_FIELDS = [
+    ("MQTT_HOST", "host", "Broker host",
+     "where the OBD agent connects. Away from home a LAN address has no route - "
+     "use the broker's tailnet address here. Comma-separated fallbacks are tried in order."),
+    ("MQTT_ALT_HOST", "host", "Fallback host (optional)",
+     "tried when the primary cannot be reached; e.g. the LAN address for at-home use"),
+    ("MQTT_PORT", "int", "Broker port", ""),
+    ("MQTT_USER", "text", "Username", "empty for an anonymous broker"),
+    ("MQTT_PASS", "secret", "Password", "stored in %s (mode 600); leave blank to keep the current one" % OBD_CONF),
+    ("MQTT_CLIENT_ID", "text", "Client ID", "must be unique per board"),
+    ("TOPIC_PREFIX", "topic", "OBD state topic prefix", ""),
+    ("DISCOVERY_PREFIX", "topic", "Home Assistant discovery prefix", ""),
+    ("BRIDGE_TOPIC", "topic", "Bridge availability topic", ""),
+    ("ARCHIVE_TOPIC_PREFIX", "topic", "Archiver topic prefix", ""),
+    ("FAST_INTERVAL", "int", "Fast poll interval (seconds)", ""),
+    ("SLOW_INTERVAL", "int", "Slow poll interval (seconds)", ""),
+    ("RETRY_INTERVAL", "int", "Retry interval (seconds)", "between attempts when the car is asleep"),
+    ("INCLUDE_CELL_PIDS", "bool", "Publish per-cell sensors",
+     "1 = 224 cell slots + 35 module slots (303 entities); 0 = aggregates only (44)"),
+    ("OBD_ONLY_AWAY", "bool", "Step aside on the home SSID",
+     "1 = only poll when not on HOME_SSID"),
+    ("HOME_SSID", "text", "Home Wi-Fi SSID", ""),
+]
+MQTT_BOOLS = {"INCLUDE_CELL_PIDS", "OBD_ONLY_AWAY"}
+MQTT_LIMITS = {"MQTT_PORT": (1, 65535), "FAST_INTERVAL": (5, 86400),
+               "SLOW_INTERVAL": (10, 86400), "RETRY_INTERVAL": (5, 86400)}
+# The agent's own defaults, so a config that omits a key still shows a valid
+# value in the form instead of failing validation on the first save.
+MQTT_DEFAULTS = {
+    "MQTT_HOST": "", "MQTT_ALT_HOST": "", "MQTT_PORT": "1883",
+    "MQTT_USER": "", "MQTT_PASS": "", "MQTT_CLIENT_ID": "xpeng-obd-pi",
+    "TOPIC_PREFIX": "xpeng/obd", "DISCOVERY_PREFIX": "homeassistant",
+    "BRIDGE_TOPIC": "xpeng/bridge/available",
+    "ARCHIVE_TOPIC_PREFIX": "xpeng/archiver",
+    "FAST_INTERVAL": "30", "SLOW_INTERVAL": "300", "RETRY_INTERVAL": "120",
+    "INCLUDE_CELL_PIDS": "0", "OBD_ONLY_AWAY": "1", "HOME_SSID": "home-network",
+}
+
+
+def validate_obd_value(key, kind, raw):
+    raw = (raw or "").strip()
+    if kind == "bool":
+        return raw if raw in ("0", "1") else None
+    if kind == "int":
+        if not re.fullmatch(r"\d{1,6}", raw):
+            return None
+        lo, hi = MQTT_LIMITS.get(key, (1, 999999))
+        value = int(raw)
+        return str(value) if lo <= value <= hi else None
+    if kind == "host":
+        raw = ",".join(part.strip() for part in raw.split(","))
+        if raw == "" and key == "MQTT_ALT_HOST":
+            return ""
+        if re.fullmatch(r"[A-Za-z0-9_.:\-]+(?:,[A-Za-z0-9_.:\-]+)*", raw):
+            return raw
+        return None
+    if kind == "topic":
+        if (re.fullmatch(r"[A-Za-z0-9_/\-]+", raw) and not raw.startswith("/")
+                and not raw.endswith("/")):
+            return raw
+        return None
+    if kind == "secret":
+        if (raw and len(raw) <= 200 and re.fullmatch(r"[\x21-\x7e]+", raw)
+                and raw[0] not in "\"'" and raw[-1] not in "\"'"):
+            return raw
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_.@+\- ]*", raw):
+        return raw
+    return None
+
+
+def write_obd_conf(updates):
+    """Rewrite only the named keys in /etc/xpeng-obd.conf, keeping comments."""
+    if not os.path.exists(OBD_CONF):
+        raise ValueError("no %s - install the OBD agent first" % OBD_CONF)
+    with open(OBD_CONF, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    out, seen = [], set()
+    for line in lines:
+        m = re.match(r"\s*([A-Z0-9_]+)\s*=", line)
+        if m and m.group(1) in updates:
+            out.append("%s=%s\n" % (m.group(1), updates[m.group(1)]))
+            seen.add(m.group(1))
+        else:
+            out.append(line)
+    for key, value in updates.items():
+        if key not in seen:
+            if out and not out[-1].endswith("\n"):
+                out[-1] += "\n"
+            out.append("%s=%s\n" % (key, value))
+    tmp = OBD_CONF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(out)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, OBD_CONF)
+
+
+def mqtt_page(values, message="", error=""):
+    mq = mqtt_status()
+    if mq.get("connected") is True:
+        probe = '<span class="ok">connected</span> to %s' % esc(mq.get("host", ""))
+    elif mq.get("connected") is False:
+        probe = '<span class="bad">not connected</span> %s %s' % (
+            esc(mq.get("host", "")), esc(mq.get("note", "")))
+    else:
+        probe = '<span class="warn">unknown</span> %s' % esc(mq.get("note", ""))
+    rows = ['<tr><th>Probe<div class="k">this page connects with the agent credentials</div></th>'
+            '<td class="v">%s</td></tr>' % probe,
+            '<tr><th>OBD availability</th><td class="v">%s</td></tr>'
+            % esc(mq.get("obd") or "not retained"),
+            '<tr><th>Archiver availability</th><td class="v">%s</td></tr>'
+            % esc(mq.get("archiver") or "not retained")]
+    fields = []
+    for key, kind, label, help_ in MQTT_FIELDS:
+        cur = values.get(key, MQTT_DEFAULTS.get(key, ""))
+        if kind == "bool":
+            opts = "".join('<option value="%s"%s>%s</option>'
+                           % (c, " selected" if c == cur else "",
+                              "yes (1)" if c == "1" else "no (0)")
+                           for c in ("1", "0"))
+            control = '<select name="%s">%s</select>' % (esc(key), opts)
+        elif kind == "secret":
+            control = ('<input type="password" name="%s" value="" size="28" '
+                       'placeholder="(unchanged)" autocomplete="new-password">' % esc(key))
+        else:
+            control = '<input name="%s" value="%s" size="28">' % (esc(key), esc(cur))
+        fields.append('<tr><th>%s<div class="k">%s</div></th><td>%s<div class="h">%s</div></td></tr>'
+                      % (esc(label), esc(key), control, esc(help_)))
+    body = ('<p class="sub">MQTT settings for the OBD agent. Away from home a LAN broker address '
+            'has no route; put the broker\'s tailnet address as the primary host and the LAN '
+            'address as the fallback. The agent rotates through them.</p>'
+            '<table>%s</table>'
+            '<form method="post" action="/mqtt"><table>%s</table>'
+            '<button type="submit">Save and restart the agent</button></form>'
+            % ("".join(rows), "".join(fields)))
+    return shell_page("MQTT", "/mqtt", body, message, error)
+
+
+# ---------------------------------------------------------------------------
+# obd statistics
+# ---------------------------------------------------------------------------
+
+def read_obd_stats():
+    try:
+        with open(OBD_STATS, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def obd_stats_page():
+    data = read_obd_stats()
+    if not data:
+        body = ('<p class="sub">No OBD statistics yet. The OBD agent writes '
+                '<span class="k">%s</span> after every successful poll cycle. '
+                'The adapter only advertises while the car is awake.</p>'
+                '<p class="sub">Check the adapter on <a href="/obd">OBD</a> and the broker on '
+                '<a href="/mqtt">MQTT</a>.</p>' % esc(OBD_STATS))
+        return shell_page("OBD stats", "/obd-stats", body)
+
+    values = data.get("values") if isinstance(data.get("values"), dict) else {}
+    cells = data.get("cells") if isinstance(data.get("cells"), list) else []
+    modules = data.get("modules") if isinstance(data.get("modules"), list) else []
+    ts = data.get("ts")
+
+    def get(slug):
+        value = values.get(slug)
+        return value if isinstance(value, (int, float)) else None
+
+    def row(label, html, hint=""):
+        return ('<tr><th>%s</th><td class="v">%s%s</td></tr>'
+                % (esc(label), html, '<div class="h">%s</div>' % esc(hint) if hint else ""))
+
+    def num(slug, unit="", digits=1):
+        value = get(slug)
+        if value is None:
+            return None
+        return ("%." + str(digits) + "f%s") % (value, (" " + unit) if unit else "")
+
+    rows = []
+    state = ('<span class="ok">online</span>' if data.get("online")
+             else '<span class="warn">car asleep / no link</span>')
+    reason = data.get("reason")
+    rows.append(row("OBD link", state,
+                    "last update %s%s" % (human_age(ts) if ts else "?",
+                                          (" - " + str(reason)) if reason else "")))
+
+    soc_parts = []
+    for label, slug in (("BMS", "state_of_charge"), ("VCU", "battery_soc"),
+                        ("preferred", "state_of_charge_vcu_preferred")):
+        text = num(slug, "%")
+        if text:
+            soc_parts.append("%s %s" % (label, text))
+    rows.append(row("State of charge", esc("  |  ".join(soc_parts)) if soc_parts
+                    else '<span class="warn">no data</span>'))
+    soh_parts = []
+    for label, slug in (("BMS", "state_of_health"),
+                        ("from usable energy", "soh_from_bms_usable_energy")):
+        text = num(slug, "%")
+        if text:
+            soh_parts.append("%s %s" % (label, text))
+    if soh_parts:
+        rows.append(row("State of health", esc("  |  ".join(soh_parts))))
+
+    voltage, current = get("battery_pack_total_voltage"), get("battery_pack_total_current")
+    if voltage is not None or current is not None:
+        bits = []
+        if voltage is not None:
+            bits.append("%.1f V" % voltage)
+        if current is not None:
+            bits.append("%.1f A" % current)
+        if voltage is not None and current is not None:
+            bits.append("%.2f kW" % (voltage * current / 1000.0))
+        rows.append(row("Battery pack", esc("  |  ".join(bits))))
+
+    for label, slug, unit, digits in (
+            ("Pack usable energy", "pack_usable_energy", "kWh", 1),
+            ("Pack capacity (BMS)", "pack_capacity_bms_reported", "Ah", 1),
+            ("Pack capacity remaining", "pack_capacity_remaining_bms", "Ah", 1),
+            ("Cumulative charge", "battery_pack_cumulative_charging", "Ah", 1),
+            ("Cumulative discharge", "battery_pack_cumulative_discharging", "Ah", 1),
+            ("Odometer", "odometer", "km", 0),
+            ("12V battery", "12v_voltage", "V", 1)):
+        text = num(slug, unit, digits)
+        if text:
+            rows.append(row(label, esc(text)))
+
+    cell_bits = []
+    for label, slug, unit, digits in (
+            ("min", "cell_voltage_min", "V", 3),
+            ("max", "cell_voltage_max", "V", 3),
+            ("delta", "cell_voltage_delta", "mV", 0),
+            ("average", "cell_voltage_average", "V", 3)):
+        text = num(slug, unit, digits)
+        if text:
+            cell_bits.append("%s %s" % (label, text))
+    low_n, high_n = get("lowest_cell_number"), get("highest_cell_number")
+    if low_n is not None:
+        cell_bits.append("lowest cell %d" % int(low_n))
+    if high_n is not None:
+        cell_bits.append("highest cell %d" % int(high_n))
+    if cell_bits:
+        rows.append(row("Cell voltages", esc("  |  ".join(cell_bits))))
+
+    temp_bits = []
+    for label, slug in (
+            ("pack max", "battery_pack_max_temperature"),
+            ("pack min", "battery_pack_min_temperature"),
+            ("module max", "module_temperature_max"),
+            ("module min", "module_temperature_min"),
+            ("coolant", "battery_coolant_temperature")):
+        text = num(slug, "C")
+        if text:
+            temp_bits.append("%s %s" % (label, text))
+    if temp_bits:
+        rows.append(row("Temperatures", esc("  |  ".join(temp_bits))))
+
+    cell_html = ""
+    valid_cells = [c for c in cells
+                   if isinstance(c, dict) and isinstance(c.get("v"), (int, float))
+                   and isinstance(c.get("n"), int)]
+    if valid_cells:
+        lowest = min(valid_cells, key=lambda c: c["v"])
+        highest = max(valid_cells, key=lambda c: c["v"])
+        low_no = int(low_n) if low_n is not None else lowest["n"]
+        high_no = int(high_n) if high_n is not None else highest["n"]
+        delta = (highest["v"] - lowest["v"]) * 1000
+        items = []
+        for cell in sorted(valid_cells, key=lambda c: c["n"]):
+            cls = ""
+            if cell["n"] == low_no:
+                cls = " low"
+            elif cell["n"] == high_no:
+                cls = " high"
+            items.append('<div class="cell%s"><span>%03d</span><b>%.3f V</b></div>'
+                         % (cls, cell["n"], cell["v"]))
+        cell_html = ('<h2>Cell voltages <span class="h">%d cells | min %.3f V (cell %d) | '
+                     'max %.3f V (cell %d) | delta %.0f mV</span></h2>'
+                     '<div class="cells">%s</div>'
+                     % (len(valid_cells), lowest["v"], lowest["n"], highest["v"],
+                        highest["n"], delta, "".join(items)))
+    else:
+        cell_html = ('<h2>Cell voltages</h2><p class="sub">no cell data in the latest '
+                     'cycle</p>')
+
+    module_html = ""
+    valid_modules = [m for m in modules
+                     if isinstance(m, dict) and isinstance(m.get("c"), (int, float))
+                     and isinstance(m.get("n"), int)]
+    if valid_modules:
+        items = ['<div class="cell"><span>%02d</span><b>%.1f C</b></div>'
+                 % (m["n"], m["c"]) for m in sorted(valid_modules, key=lambda m: m["n"])]
+        module_html = ('<h2>Module temperatures <span class="h">%d modules</span></h2>'
+                       '<div class="cells">%s</div>'
+                       % (len(valid_modules), "".join(items)))
+
+    body = ('<p class="sub">Latest values decoded by the OBD agent '
+            '(a slow full cycle runs every few minutes, the fast PIDs every 30 s). '
+            'Read from the local cache, so it shows even while MQTT is offline.</p>'
+            '<table>%s</table>%s%s' % ("".join(rows), cell_html, module_html))
+    return shell_page("OBD stats", "/obd-stats", body)
+
+
+# ---------------------------------------------------------------------------
+# services / restart
+# ---------------------------------------------------------------------------
+
+SERVICES = [
+    ("xpeng-obd", "OBD -> MQTT bridge", "BLE polling and MQTT publishing"),
+    ("xpeng-loop", "Archiver loop", "copies, verifies and deletes dashcam clips"),
+    ("xpeng-gadget", "USB mass-storage gadget",
+     "the drive the car sees - it re-enumerates while the copy runs"),
+    ("xpeng-settings", "Settings page", "this web server - the reply is sent before it restarts"),
+    ("tailscaled", "Tailscale", "the tailnet link"),
+    ("bluetooth", "Bluetooth", "the BLE stack (hci0)"),
+    ("NetworkManager", "NetworkManager", "Wi-Fi on the vendor image"),
+    ("wpa_supplicant@wlan0", "wpa_supplicant (wlan0)", "Wi-Fi on the Armbian image"),
+]
+
+
+def service_state(unit):
+    rc, out = run(["systemctl", "is-active", unit], timeout=5)
+    return scrub(out).strip() or "unknown"
+
+
+def schedule_systemd(unit, argv, delay=2):
+    """Run argv after a short delay; systemd-run survives the web reply."""
+    if shutil.which("systemd-run"):
+        rc, _ = run(["systemd-run", "--quiet", "--collect", "--on-active=%d" % delay,
+                     "--unit=%s" % unit] + argv, timeout=10)
+        if rc == 0:
+            return
+    def later():
+        time.sleep(delay)
+        try:
+            subprocess.call(argv)
+        except Exception:
+            pass
+    threading.Thread(target=later, daemon=True).start()
+
+
+def restart_service(unit):
+    allowed = {item[0] for item in SERVICES}
+    if unit not in allowed:
+        raise ValueError("unknown service")
+    if unit == SETTINGS_SERVICE:
+        schedule_systemd("xpeng-settings-restart", ["systemctl", "restart", unit], 2)
+        return "Restarting the settings page in 2 s; reload this page in a moment."
+    rc, out = run(["systemctl", "restart", unit], timeout=40)
+    if rc != 0:
+        raise OSError("systemctl restart %s failed: %s"
+                      % (unit, scrub(out).strip()[:120] or "exit %d" % rc))
+    return "Restarted %s." % unit
+
+
+def services_page(message="", error=""):
+    rows = []
+    for unit, label, hint in SERVICES:
+        state = service_state(unit)
+        cls = "ok" if state == "active" else ("bad" if state == "failed" else "warn")
+        rows.append(
+            '<tr><th>%s<div class="k">%s</div></th>'
+            '<td class="v"><span class="%s">%s</span><div class="h">%s</div></td>'
+            '<td><form method="post" action="/services" style="display:inline">'
+            '<input type="hidden" name="service" value="%s">'
+            '<input type="hidden" name="action" value="restart">'
+            '<button type="submit" class="alt" style="margin:0" '
+            'onclick="return confirm(\'Restart %s?\')">Restart</button>'
+            '</form></td></tr>'
+            % (esc(label), esc(unit), cls, esc(state), esc(hint), esc(unit), esc(label)))
+    body = ('<p class="sub">Restart a component without SSH. A gadget restart makes the '
+            'car\'s USB drive disappear and re-enumerate; the recorder resumes by itself.</p>'
+            '<table>%s</table>'
+            '<h2>Host</h2>'
+            '<form method="post" action="/services">'
+            '<input type="hidden" name="action" value="reboot">'
+            '<button type="submit" onclick="return confirm(\'Reboot the host?\')">'
+            'Reboot host</button>'
+            '<div class="h">The board goes down for ~30-60 s; Wi-Fi, Tailscale, the archiver '
+            'and the car drive all come back on their own.</div></form>'
+            % "".join(rows))
+    return shell_page("Services", "/services", body, message, error)
+
+
+# ---------------------------------------------------------------------------
 # obd / bluetooth
 # ---------------------------------------------------------------------------
 
@@ -824,24 +1255,7 @@ def scan_ble(seconds=8):
 def write_obd_adapter(mac):
     if not MAC_RE.match(mac or ""):
         raise ValueError("not a MAC address")
-    if not os.path.exists(OBD_CONF):
-        raise ValueError("no %s - install the OBD agent first" % OBD_CONF)
-    with open(OBD_CONF, encoding="utf-8") as fh:
-        lines = fh.readlines()
-    out, seen = [], False
-    for line in lines:
-        if re.match(r"\s*OBD_ADAPTER\s*=", line):
-            out.append("OBD_ADAPTER=%s\n" % mac)
-            seen = True
-        else:
-            out.append(line)
-    if not seen:
-        out.append("OBD_ADAPTER=%s\n" % mac)
-    tmp = OBD_CONF + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.writelines(out)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, OBD_CONF)
+    write_obd_conf({"OBD_ADAPTER": mac})
     run(["systemctl", "restart", OBD_SERVICE], timeout=20)
 
 
@@ -1179,6 +1593,12 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(obd_page(scanned="scan=" in query))
         elif path == "/perf":
             self.respond(perf_page())
+        elif path == "/obd-stats":
+            self.respond(obd_stats_page())
+        elif path == "/mqtt":
+            self.respond(mqtt_page(obd_conf_values()))
+        elif path == "/services":
+            self.respond(services_page())
         else:
             self.respond(shell_page("Not found", "", '<p class="sub">No such page.</p>'), 404)
 
@@ -1203,6 +1623,46 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 return self.respond(wifi_page(error="could not write the profile: %s" % exc), 500)
             return self.respond(wifi_page(message="Added %s." % ssid))
+
+        if path == "/mqtt":
+            updates, rejected = {}, []
+            for key, kind, _, _ in MQTT_FIELDS:
+                raw = (form.get(key) or [""])[0]
+                if kind == "secret" and raw.strip() == "":
+                    continue
+                value = validate_obd_value(key, kind, raw)
+                if value is None:
+                    rejected.append(key)
+                else:
+                    updates[key] = value
+            if rejected:
+                return self.respond(mqtt_page(obd_conf_values(),
+                                              error="Rejected: " + ", ".join(rejected)), 400)
+            try:
+                write_obd_conf(updates)
+            except ValueError as exc:
+                return self.respond(mqtt_page(obd_conf_values(), error=str(exc)), 400)
+            except OSError as exc:
+                return self.respond(mqtt_page(obd_conf_values(),
+                                              error="could not write the config: %s" % exc), 500)
+            run(["systemctl", "restart", OBD_SERVICE], timeout=20)
+            return self.respond(mqtt_page(obd_conf_values(),
+                                          message="Saved; the OBD agent was restarted."))
+
+        if path == "/services":
+            action = (form.get("action") or [""])[0]
+            if action == "reboot":
+                schedule_systemd("xpeng-settings-reboot", ["systemctl", "reboot"], 2)
+                return self.respond(services_page(message="Rebooting in 2 seconds."))
+            if action == "restart":
+                try:
+                    message = restart_service((form.get("service") or [""])[0])
+                except ValueError as exc:
+                    return self.respond(services_page(error=str(exc)), 400)
+                except OSError as exc:
+                    return self.respond(services_page(error=str(exc)), 500)
+                return self.respond(services_page(message=message))
+            return self.respond(services_page(error="unknown action"), 400)
 
         if path == "/obd":
             action = (form.get("action") or [""])[0]

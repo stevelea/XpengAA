@@ -23,6 +23,7 @@ import logging
 import os
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator
@@ -104,6 +105,10 @@ class Config:
 
     adapter: str = "AA:BB:CC:DD:EE:FF"
     mqtt_host: str = "192.0.2.30"
+    # Optional second address (comma-separated lists are accepted in either):
+    # the bridge rotates through them when one cannot be reached, e.g. the LAN
+    # address of the broker at home and its tailnet address away from home.
+    mqtt_alt_host: str = ""
     mqtt_port: int = 1883
     mqtt_user: str = ""
     mqtt_pass: str = ""
@@ -129,7 +134,19 @@ class Config:
     bridge_topic: str = "xpeng/bridge/available"
     archive_status_file: str = "/var/lib/xpeng/status.json"
     archive_topic_prefix: str = "xpeng/archiver"
+    # Latest decoded values written for the settings page (SoC, SoH, cells).
+    stats_file: str = "/var/lib/xpeng/obd-stats.json"
     log_level: str = "INFO"
+
+    def hosts(self) -> list[str]:
+        """Broker addresses in priority order, de-duplicated."""
+        out: list[str] = []
+        for item in (self.mqtt_host, self.mqtt_alt_host):
+            for part in str(item or "").split(","):
+                part = part.strip()
+                if part and part not in out:
+                    out.append(part)
+        return out
 
     @classmethod
     def load(cls, path: str) -> "Config":
@@ -151,6 +168,7 @@ class Config:
             field = {
                 "OBD_ADAPTER": "adapter",
                 "MQTT_HOST": "mqtt_host",
+                "MQTT_ALT_HOST": "mqtt_alt_host",
                 "MQTT_USER": "mqtt_user",
                 "MQTT_PASS": "mqtt_pass",
                 "MQTT_CLIENT_ID": "mqtt_client_id",
@@ -158,6 +176,7 @@ class Config:
                 "BRIDGE_TOPIC": "bridge_topic",
                 "ARCHIVE_STATUS_FILE": "archive_status_file",
                 "ARCHIVE_TOPIC_PREFIX": "archive_topic_prefix",
+                "OBD_STATS_FILE": "stats_file",
                 "DISCOVERY_PREFIX": "discovery_prefix",
                 "LOG_LEVEL": "log_level",
             }.get(key)
@@ -253,12 +272,16 @@ class Agent:
         self.cfg = cfg
         self.once = once
         self.elm = Elm327(cfg.adapter, scan_timeout=float(cfg.scan_timeout))
-        self.mqtt = mqtt.Client(client_id=cfg.mqtt_client_id)
-        if cfg.mqtt_user:
-            self.mqtt.username_pw_set(cfg.mqtt_user, cfg.mqtt_pass or None)
-        self.mqtt.will_set(cfg.bridge_topic, "offline", qos=1, retain=True)
-        self.mqtt.on_connect = self._on_connect
+        # The client object is replaced for each connection attempt so a stale
+        # socket or half-read state from one broker address cannot leak into the
+        # next; the link is driven by _mqtt_worker on its own thread.
+        self.mqtt: mqtt.Client | None = None
         self._mqtt_rc: int | None = None
+        self._mqtt_connected = threading.Event()
+        self._mqtt_stop = threading.Event()
+        self._mqtt_thread: threading.Thread | None = None
+        self._mqtt_host: str | None = None
+        self._discovery_last = 0.0
         self._next_slow = 0.0
         self._stop = asyncio.Event()
         self._last_status: dict[str, Any] = {}
@@ -301,39 +324,149 @@ class Agent:
         return ""
 
     # ── MQTT ────────────────────────────────────────────────────────────
-    def _on_connect(self, _client: mqtt.Client, _userdata: Any, _flags: Any, rc: int) -> None:
-        self._mqtt_rc = rc
-        if rc:
-            _LOGGER.error(
-                "MQTT connection refused: rc=%d %s", rc, mqtt.connack_string(rc)
-            )
-        else:
-            _LOGGER.info("MQTT connected to %s:%d", self.cfg.mqtt_host, self.cfg.mqtt_port)
-            self.publish(self.cfg.bridge_topic, "online", qos=1)
+    @staticmethod
+    def _reason_code(value: Any) -> int | None:
+        """CONNACK/disconnect code as int (paho 1.x passes int, 2.x a ReasonCode)."""
+        if value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        return getattr(value, "value", None)
 
-    def connect_mqtt(self, wait: float = 10.0) -> None:
-        """Connect and wait for the CONNACK: rc=5 (not authorised) is silent otherwise."""
-        self.mqtt.connect(self.cfg.mqtt_host, self.cfg.mqtt_port, keepalive=60)
-        self.mqtt.loop_start()
-        deadline = time.monotonic() + wait
-        while self._mqtt_rc is None and time.monotonic() < deadline:
-            time.sleep(0.1)
+    def _new_client(self) -> mqtt.Client:
+        client = mqtt.Client(client_id=self.cfg.mqtt_client_id)
+        if self.cfg.mqtt_user:
+            client.username_pw_set(self.cfg.mqtt_user, self.cfg.mqtt_pass or None)
+        client.will_set(self.cfg.bridge_topic, "offline", qos=1, retain=True)
+        client.on_connect = self._on_connect
+        client.on_disconnect = self._on_disconnect
+        # "No route to host" must not block the agent for the kernel's full SYN
+        # retry timeout (paho has no public timeout argument on connect()).
+        try:
+            client.connect_timeout = 5.0
+        except (AttributeError, ValueError, RuntimeError):
+            try:
+                client._connect_timeout = 5.0
+            except Exception:  # noqa: BLE001
+                pass
+        return client
+
+    def _on_connect(self, _client: mqtt.Client, _userdata: Any, _flags: Any, rc: Any, *args: Any) -> None:
+        code = self._reason_code(rc)
+        self._mqtt_rc = code
+        if code:
+            _LOGGER.error(
+                "MQTT connection refused: rc=%s %s", code, mqtt.connack_string(code)
+            )
+            return
+        self._mqtt_connected.set()
+        _LOGGER.info(
+            "MQTT connected to %s:%d", self._mqtt_host or self.cfg.mqtt_host, self.cfg.mqtt_port
+        )
+        self.publish(self.cfg.bridge_topic, "online", qos=1)
+        # Retained discovery is normally kept by the broker, but a broker
+        # restart drops it; re-announce after a reconnect, at most every 5 min.
+        now = time.monotonic()
+        if now - self._discovery_last >= 300:
+            self._discovery_last = now
+            self.publish_discovery()
+            self._archiver.publish_discovery()
+
+    def _on_disconnect(self, _client: mqtt.Client, _userdata: Any, *args: Any) -> None:
+        self._mqtt_connected.clear()
+        code = self._reason_code(args[-1]) if args else None
+        if code not in (None, 0):
+            _LOGGER.warning("MQTT disconnected (rc=%s), reconnecting", code)
+
+    def _discard_client(self, client: mqtt.Client) -> None:
+        self._mqtt_connected.clear()
+        try:
+            client.disconnect()
+            client.loop(timeout=0.2)
+        except Exception:  # noqa: BLE001
+            pass
+        if self.mqtt is client:
+            self.mqtt = None
+
+    def _mqtt_connect_once(self, host: str) -> bool:
+        """Connect to one broker address. True once CONNACK says rc=0."""
+        client = self._new_client()
+        self.mqtt = client
+        self._mqtt_rc = None
+        self._mqtt_connected.clear()
+        try:
+            client.connect(host, self.cfg.mqtt_port, keepalive=60)
+        except Exception as exc:  # noqa: BLE001 - DNS, routing, TLS, paho's own errors
+            _LOGGER.info("MQTT: %s:%d unreachable (%s)", host, self.cfg.mqtt_port, exc)
+            self._discard_client(client)
+            return False
+        self._mqtt_host = host
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and self._mqtt_rc is None:
+            client.loop(timeout=0.2)
         if self._mqtt_rc is None:
-            raise SystemExit(
-                f"MQTT broker {self.cfg.mqtt_host}:{self.cfg.mqtt_port} did not answer CONNACK"
-            )
+            _LOGGER.warning("MQTT: %s:%d did not answer CONNACK", host, self.cfg.mqtt_port)
+            self._discard_client(client)
+            return False
         if self._mqtt_rc != 0:
-            raise SystemExit(
-                f"MQTT refused (rc={self._mqtt_rc} {mqtt.connack_string(self._mqtt_rc)}); "
-                "set MQTT_USER/MQTT_PASS in the config"
-            )
+            self._discard_client(client)
+            return False
+        return True
+
+    def _mqtt_worker(self) -> None:
+        """Own the broker link: rotate addresses, reconnect, never die silently."""
+        hosts = self.cfg.hosts()
+        if not hosts:
+            _LOGGER.error("MQTT_HOST is not configured - OBD data will not be published")
+            return
+        while not self._mqtt_stop.is_set():
+            for host in hosts:
+                if self._mqtt_stop.is_set():
+                    break
+                if not self._mqtt_connect_once(host):
+                    continue
+                client = self.mqtt
+                while not self._mqtt_stop.is_set() and client is not None:
+                    try:
+                        client.loop(timeout=0.5)
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.warning("MQTT loop error: %s", exc)
+                        break
+                    if not client.is_connected():
+                        break
+                if self._mqtt_stop.is_set():
+                    break
+                if client is not None:
+                    _LOGGER.warning(
+                        "MQTT: connection to %s lost, rotating broker address", host
+                    )
+                    self._discard_client(client)
+            self._mqtt_stop.wait(self.cfg.retry_interval)
+
+    def close(self) -> None:
+        """Publish the offline marker, let it flush, and stop the link thread."""
+        self.offline()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and self._mqtt_connected.is_set():
+            time.sleep(0.05)
+        self._mqtt_stop.set()
+        thread = self._mqtt_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        client = self.mqtt
+        if client is not None:
+            self._discard_client(client)
 
     def publish(self, topic: str, payload: Any, *, retain: bool = True, qos: int = 0) -> None:
+        client = self.mqtt
+        if client is None or not self._mqtt_connected.is_set():
+            _LOGGER.debug("MQTT not connected; dropped %s", topic)
+            return
         if isinstance(payload, (dict, list)):
             payload = json.dumps(payload, separators=(",", ":"))
-        info = self.mqtt.publish(topic, str(payload), qos=qos, retain=retain)
+        info = client.publish(topic, str(payload), qos=qos, retain=retain)
         if info.rc:
-            _LOGGER.warning("publish to %s failed rc=%d", topic, info.rc)
+            _LOGGER.debug("publish to %s failed rc=%d", topic, info.rc)
 
     def publish_discovery(self) -> None:
         device = {
@@ -454,6 +587,7 @@ class Agent:
         }
         self.publish(self._topic("status"), status)
         self._last_status = status
+        self._write_stats(values, status)
         _LOGGER.debug("cycle: %d ok, %d failed in %.1fs", ok, failed, status["seconds"])
         return status
 
@@ -471,6 +605,7 @@ class Agent:
         if self._last_status:
             payload["last_success"] = self._last_status
         self.publish(self._topic("status"), payload)
+        self._write_stats(None, payload, online=False, reason=reason)
 
     _by_key: dict[str, Entity]
 
@@ -522,6 +657,63 @@ class Agent:
         if full and remain is not None:
             values["derived:soc_from_capacity"] = remain / full * 100.0
 
+    def _read_stats(self) -> dict[str, Any]:
+        try:
+            with open(self.cfg.stats_file, encoding="utf-8") as handle:
+                data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _write_stats(self, values: dict[str, float] | None,
+                     status: dict[str, Any] | None, *,
+                     online: bool = True, reason: str = "") -> None:
+        """Persist the latest decoded values for the settings page.
+
+        A successful cycle replaces values/cells; an offline cycle keeps the
+        last good snapshot and only marks it stale with the reason.
+        """
+        payload: dict[str, Any] = {} if online else self._read_stats()
+        payload["ts"] = int(time.time())
+        payload["online"] = bool(online)
+        if status is not None:
+            payload["status"] = status
+        if online and values is not None:
+            rendered: dict[str, float] = {}
+            cells: list[dict[str, Any]] = []
+            modules: list[dict[str, Any]] = []
+            for key, value in values.items():
+                pid = PIDS_BY_KEY.get(key)
+                if pid is not None:
+                    slug, precision = _slug(pid.name), pid.precision
+                else:
+                    derived = DERIVED_ENTITY.get(key)
+                    if derived is None:
+                        continue
+                    slug, precision = _slug(derived[0]), derived[4]
+                rendered[slug] = round(value, precision)
+                if key.startswith(CELL_COMMAND + ":"):
+                    cells.append({"n": int(key.rsplit(":", 1)[1]) + 1,
+                                  "v": round(value, 3)})
+                elif key.startswith(MODULE_COMMAND + ":"):
+                    modules.append({"n": int(key.rsplit(":", 1)[1]) + 1,
+                                    "c": round(value, 1)})
+            payload["values"] = rendered
+            payload["cells"] = sorted(cells, key=lambda item: item["n"])
+            payload["modules"] = sorted(modules, key=lambda item: item["n"])
+            payload.pop("reason", None)
+        if reason:
+            payload["reason"] = reason
+        try:
+            directory = os.path.dirname(self.cfg.stats_file) or "."
+            os.makedirs(directory, exist_ok=True)
+            tmp = self.cfg.stats_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, separators=(",", ":"))
+            os.replace(tmp, self.cfg.stats_file)
+        except OSError as exc:
+            _LOGGER.debug("cannot write %s: %s", self.cfg.stats_file, exc)
+
     async def run(self) -> None:
         # Python 3.9: an asyncio.Event created in __init__ binds to the loop that
         # exists at that moment (none - asyncio.run has not made one yet), and
@@ -530,8 +722,10 @@ class Agent:
         # where the loop parameter was removed.
         self._stop = asyncio.Event()
         self._index()
-        self.connect_mqtt()
-        self.publish_discovery()
+        self._mqtt_stop.clear()
+        self._mqtt_thread = threading.Thread(
+            target=self._mqtt_worker, name="mqtt-link", daemon=True)
+        self._mqtt_thread.start()
         archiver_task = asyncio.create_task(self._archiver.run(self._stop))
         try:
             await self._loop()
@@ -555,10 +749,13 @@ class Agent:
                 if self.elm.connected:
                     self.offline()
                     await self.elm.async_disconnect()
-                self.publish(
-                    self._topic("status"),
-                    {"online": False, "reason": "at home - HA integration owns the adapter"},
-                )
+                away_payload = {
+                    "online": False,
+                    "reason": "at home - HA integration owns the adapter",
+                }
+                self.publish(self._topic("status"), away_payload)
+                self._write_stats(None, away_payload, online=False,
+                                  reason=away_payload["reason"])
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=60)
                 except asyncio.TimeoutError:
@@ -622,9 +819,7 @@ def main() -> int:
     try:
         asyncio.run(runner())
     finally:
-        agent.offline()
-        agent.mqtt.loop_stop()
-        agent.mqtt.disconnect()
+        agent.close()
     return 0
 
 

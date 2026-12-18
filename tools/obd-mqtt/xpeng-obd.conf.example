@@ -2,9 +2,12 @@
 # The adapter is the Veepeak OBDCheck BLE already used by the ha_odb integration.
 OBD_ADAPTER=AA:BB:CC:DD:EE:FF
 
-# Home Assistant's Mosquitto add-on. Reachable both on the LAN and over the
-# tailnet (the Pi accepts 192.0.2.0/24 through ha-1 when it is away).
+# Home Assistant's Mosquitto add-on. Away from home the LAN address has no
+# route; put the broker's tailnet address in MQTT_HOST and the LAN address in
+# MQTT_ALT_HOST (or comma-separate them in MQTT_HOST). The agent rotates
+# through the addresses, reconnecting when the link drops.
 MQTT_HOST=192.0.2.30
+MQTT_ALT_HOST=
 MQTT_PORT=1883
 MQTT_USER=
 MQTT_PASS=
@@ -16,6 +19,9 @@ DISCOVERY_PREFIX=homeassistant
 # Archiver status written by run/xpeng-archive.sh and mirrored to MQTT.
 ARCHIVE_STATUS_FILE=/var/lib/xpeng/status.json
 ARCHIVE_TOPIC_PREFIX=xpeng/archiver
+
+# Latest decoded values (SoC, SoH, cells) for the settings page's /obd-stats.
+OBD_STATS_FILE=/var/lib/xpeng/obd-stats.json
 
 # Polling: fast PIDs every 30 s, the big ISO-TP answers every 5 min.
 FAST_INTERVAL=30
