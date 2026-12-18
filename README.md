@@ -33,7 +33,11 @@ still the car board):
 | Verified from a **read-only loop mount while the car had the drive open** — no unmount | ✅ |
 | Clips browsable in the dashcam viewer, emergency/normal labelled correctly | ✅ |
 | Live view in Frigate (3 cameras) — optional | ✅ |
-| Settings page on the board (port 8081) | ✅ five pages on the A5E |
+| Settings page on the board (port 8081) | ✅ nine pages on the A5E: status, **local clips**, settings, Wi-Fi, OBD, **OBD stats**, MQTT, services/restart, perf |
+| Local clip viewer on the board (play/download from the drive image) | ✅ A5E `/clips`; HTTP Range playback, no transcode |
+| OBD stats page (SoC, SoH, cell voltages, module temps) | ✅ A5E `/obd-stats` |
+| MQTT broker config page + LAN/tailnet address failover | ✅ A5E `/mqtt` |
+| Restart components / reboot host from the web UI | ✅ A5E `/services` |
 | Delete-from-drive / retention logic | ✅ unit-tested (45 assertions) |
 | Unattended archiving | ✅ `xpeng-loop.service`, running continuously |
 | Drive image larger than 64 GiB | ✅ 160 GiB on the A5E |
@@ -174,12 +178,26 @@ that at ~3 % of a core, software encoding costs ~43 %. See
 
 **Entirely optional** — nothing in the archiver depends on it.
 
-## Optional: settings page and web viewer
+## Optional: settings page and viewers
 
-- `tools/xpeng-settings/` — a dependency-free settings page (port 8081): status, settings,
-  Wi-Fi, OBD and performance pages.
-- A web viewer is *not* included. Any viewer that indexes `XP_DCIM` and `XP_EMER_DCIM` works;
-  the reference deployment points an existing XPENG viewer at the archive.
+- `tools/xpeng-settings/` — a dependency-free web UI on port 8081 (stdlib Python, Basic
+  auth). Pages: Status, **Clips** (the lite local dashcam viewer), Settings, Wi-Fi, OBD
+  adapter, **OBD stats**, **MQTT** config, **Services** (restart units / reboot host) and
+  Perf. See [`tools/xpeng-settings/README.md`](tools/xpeng-settings/README.md).
+- **Local clips viewer** (`/clips`): browses the clips on the board's own drive image
+  (`/mnt/cam`), grouped by recording minute and day, with front/360 links, play and
+  download. It serves the MP4 as-is with HTTP Range support; there is no thumbnailing,
+  map, trip detection or transcoding (the board has no ffmpeg). Clips are HEVC, so playback
+  needs a browser with HEVC decode (Safari, or Safari on macOS); otherwise download the
+  clip. This is deliberately small — the full viewer with trips, maps, thumbnails, speed
+  and LCC analysis lives separately and points at the NAS archive.
+- `tools/obd-mqtt/` — the OBD-II → MQTT bridge. `MQTT_HOST`/`MQTT_ALT_HOST` accept
+  comma-separated broker addresses; the agent fails over between them (e.g. tailnet
+  address away, LAN address at home), reconnects without exiting, and writes the latest
+  decoded values to `OBD_STATS_FILE` for the `/obd-stats` page.
+- A full archive web viewer is still *not* included on the board. Any viewer that indexes
+  `XP_DCIM` and `XP_EMER_DCIM` works; the reference deployment points an existing XPENG
+  viewer at the NAS archive.
 
 ## Differences from TeslaUSB
 
@@ -189,7 +207,7 @@ that at ~3 % of a core, software encoding costs ~43 %. See
 | Lanes | one archive run | emergency and normal, separate policies and cadences |
 | Deletion | after upload | after upload **and** a retention window, still gated on verification |
 | Retention | snapshots/reflinks | none — dropped deliberately |
-| Web UI | `teslausb-www` (Tesla events) | not included; optional settings page only |
+| Web UI | `teslausb-www` (Tesla events) | optional settings page + lite local clip viewer |
 
 With `XPENG_MODE` unset the Tesla code path is unchanged.
 

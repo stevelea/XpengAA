@@ -70,13 +70,17 @@ hardware verdicts.
   (`/backingfiles/music_disk.bin`) — stops the gadget, rw-mounts the image,
   rsyncs into `Music/`, restarts the gadget. `--dry-run` / `--force` / `--keep-gadget`.
   Installed on the car board as `/usr/local/bin/xpeng-music-import`.
-- `tools/xpeng-settings/` — the Pi's settings page (stdlib Python, port 8081). `install.sh`
-  also purges nginx from the Pi.
+- `tools/xpeng-settings/` — the board's web UI (stdlib Python, port 8081, Basic auth):
+  status, `/clips` lite local viewer (play/download clips from `/mnt/cam`, no transcode),
+  settings, Wi-Fi, OBD adapter, `/obd-stats`, `/mqtt` config, `/services` restart/reboot,
+  perf. `install.sh` also purges nginx.
 - `tools/obd-mqtt/` — standalone OBD-II → MQTT bridge for the same board: the `ha-odb`
-  ELM327/ISO-TP code on plain bleak, polling the Veepeak BLE adapter while the car is
-  away and publishing HA discovery (`xpeng/obd/*`). Away-only by default; see its README.
-- **No viewer is included.** The reference deployment points an existing XPENG dashcam
-  viewer (indexing `XP_DCIM` / `XP_EMER_DCIM`) at the archive; the archiver's default
+  ELM327/ISO-TP code on plain bleak, publishing HA discovery (`xpeng/obd/*`). It rotates
+  through `MQTT_HOST`/`MQTT_ALT_HOST` (LAN vs tailnet), reconnects on link loss, and writes
+  `/var/lib/xpeng/obd-stats.json` for `/obd-stats`. See its README.
+- **No full archive viewer is included.** The board's `/clips` page is only the lite
+  local viewer; the reference deployment points an existing XPENG dashcam viewer
+  (indexing `XP_DCIM` / `XP_EMER_DCIM`) at the NAS archive; the archiver's default
   `XPENG_ARCHIVE_SUBDIR` targets that tree. See `doc/XpengPort.md` §7.9.
 
 ## Commands
