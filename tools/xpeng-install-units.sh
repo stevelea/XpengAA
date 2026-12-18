@@ -4,6 +4,7 @@
 # that the upstream installer does not create:
 #
 #   xpeng-fsck.service    repair a dirty FAT on cam_disk.bin before the gadget binds
+#   xpeng-drive-cleanup.service  scheduled deletion of clips past the drive window (daily timer)
 #   xpeng-gadget.service  bind cam_disk.bin to the car's port at boot
 #   xpeng-cam.service     a read-only loop mount of the same image at /mnt/cam
 #   xpeng-tz.service      push the system timezone into the kernel (sys_tz)
@@ -31,6 +32,7 @@ REPO="$(dirname "$HERE")"
 install -m 755 "$REPO/run/xpeng-tz-kernel.sh" /usr/local/sbin/xpeng-tz-kernel
 install -m 755 "$REPO/run/xpeng-cam-mount.sh" /usr/local/sbin/xpeng-cam-mount
 install -m 755 "$REPO/run/xpeng-fsck.sh" /usr/local/sbin/xpeng-fsck
+install -m 755 "$REPO/run/xpeng-drive-cleanup.sh" /usr/local/sbin/xpeng-drive-cleanup
 install -m 755 "$REPO/run/xpeng-wifi-home.sh" /usr/local/bin/xpeng-wifi-home
 log "scripts installed in /usr/local/sbin and /usr/local/bin"
 
@@ -75,6 +77,19 @@ TimeoutStartSec=30
 
 [Install]
 WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/xpeng-drive-cleanup.service <<'UNIT'
+[Unit]
+Description=XPENGUSB: delete verified clips older than the drive retention window
+After=local-fs.target xpeng-gadget.service xpeng-cam.service
+ConditionPathExists=/backingfiles/cam_disk.bin
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/xpeng-drive-cleanup
+TimeoutStartSec=1200
+Nice=10
 UNIT
 
 cat > /etc/systemd/system/xpeng-cam.service <<'UNIT'
@@ -143,5 +158,8 @@ UNIT
 
 systemctl daemon-reload
 systemctl enable xpeng-fsck.service xpeng-gadget.service xpeng-cam.service xpeng-tz.service xpeng-wifi-home.timer >/dev/null 2>&1 || true
+if [ -x /usr/local/sbin/xpeng-drive-cleanup ]; then
+  /usr/local/sbin/xpeng-drive-cleanup --install-timer || log "WARNING: could not install the drive cleanup timer"
+fi
 log "units installed and enabled"
 log "start them with: systemctl start xpeng-fsck xpeng-gadget xpeng-cam xpeng-tz xpeng-wifi-home.timer"

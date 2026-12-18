@@ -52,6 +52,8 @@ OBD_CONF = os.environ.get("XPENG_OBD_CONF", "/etc/xpeng-obd.conf")
 OBD_SERVICE = "xpeng-obd"
 OBD_STATS = os.environ.get("XPENG_OBD_STATS_FILE", "/var/lib/xpeng/obd-stats.json")
 SETTINGS_SERVICE = "xpeng-settings"
+CLEANUP_CMD = os.environ.get("XPENG_CLEANUP_CMD", "/usr/local/sbin/xpeng-drive-cleanup")
+CLEANUP_STATUS = os.environ.get("XPENG_CLEANUP_STATUS", "/var/lib/xpeng/drive-cleanup.json")
 # Local clip viewer: roots are colon-separated. /mnt/cam is the read-only mount
 # of the car's drive image, so these are the files the car has not yet archived
 # or the last two weeks it still keeps. The NAS archive is not mounted away from
@@ -72,7 +74,16 @@ FIELDS = [
      "14 = a two-week window. A clip is deleted only once the archive already holds "
      "it and it is older than this. 0 = delete as soon as it is verified."),
     ("XPENG_DELETE_AFTER_UPLOAD", "choice", "Allow deleting from the drive at all",
-     "1 = yes (the drive is the car's, so this is what keeps it clear); 0 = never delete"),
+     "1 = allow the scheduled cleanup to delete clips once archived and past the window; "
+     "0 = never delete"),
+    ("XPENG_CLEANUP_TIME", "time", "Daily drive cleanup time",
+     "HH:MM local time (24 h), default 04:00. The drive is only taken when the car has "
+     "been quiet for the window below."),
+    ("XPENG_CLEANUP_QUIET_SECONDS", "int", "Cleanup quiet window (seconds)",
+     "Only take the drive if the recorder image has been untouched this long (default 300)"),
+    ("XPENG_CLEANUP_WAIT_SECONDS", "int", "Cleanup wait for quiet at most (seconds)",
+     "At the scheduled time, wait this long for the car to stop writing before skipping "
+     "this run (default 300)"),
     ("XPENG_VIEWS", "choice", "Which camera views to archive",
      "'front' halves the volume; both views costs roughly twice the bandwidth"),
     ("XPENG_MIN_AGE", "int", "Settle window (seconds)",
@@ -100,11 +111,15 @@ CHOICE_LABELS = {
     ("XPENG_NORMAL_SYNC", "home"): "home only - recommended, the lane is huge",
     ("XPENG_NORMAL_SYNC", "always"): "always - uploads over mobile data too",
     ("XPENG_NORMAL_SYNC", "off"): "off - never sync normal driving",
-    ("XPENG_DELETE_AFTER_UPLOAD", "1"): "yes - delete from the drive once archived and past the window",
+    ("XPENG_DELETE_AFTER_UPLOAD", "1"): "yes - scheduled cleanup deletes from the drive once archived and past the window",
     ("XPENG_DELETE_AFTER_UPLOAD", "0"): "no - never delete from the drive",
 }
+DEFAULTS = {"XPENG_CLEANUP_TIME": "04:00", "XPENG_CLEANUP_QUIET_SECONDS": "300",
+            "XPENG_CLEANUP_WAIT_SECONDS": "300"}
 LIMITS = {"XPENG_RETENTION_DAYS": (0, 3650), "XPENG_DRIVE_RETENTION_DAYS": (0, 3650),
           "XPENG_MIN_AGE": (0, 86400),
+          "XPENG_CLEANUP_QUIET_SECONDS": (0, 86400),
+          "XPENG_CLEANUP_WAIT_SECONDS": (0, 86400),
           "XPENG_EMERGENCY_INTERVAL": (30, 86400), "XPENG_NORMAL_INTERVAL": (30, 86400)}
 
 STYLE = """
@@ -194,6 +209,8 @@ def validate(key, kind, raw):
         lo, hi = LIMITS.get(key, (0, 999999))
         n = int(raw)
         return str(n) if lo <= n <= hi else None
+    if kind == "time":
+        return raw if re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", raw) else None
     # text: letters, digits, spaces, underscore, dot, dash only
     if re.fullmatch(r"[A-Za-z0-9_.\- ]*", raw):
         return raw
@@ -563,6 +580,24 @@ def status_page():
                facts["mem_used_pct"] or 0,
                (", %.1f C" % facts["temp_c"]) if facts.get("temp_c") else ""))
 
+    conf = read_conf()
+    cst = {}
+    try:
+        with open(CLEANUP_STATUS, encoding="utf-8") as fh:
+            cst = json.load(fh)
+    except Exception:
+        cst = {}
+    cleanup_hint = "daily at %s; deletes verified clips older than %s day(s)" % (
+        conf.get("XPENG_CLEANUP_TIME", "04:00"),
+        conf.get("XPENG_DRIVE_RETENTION_DAYS", "14"))
+    if cst:
+        row("Drive cleanup", "%s - %s deleted, %s eligible, %s failed (%s)"
+            % (esc(cst.get("state", "?")), cst.get("deleted", 0),
+               cst.get("eligible", 0), cst.get("kept", 0),
+               esc(human_age(cst.get("ts", 0)))), cleanup_hint)
+    else:
+        row("Drive cleanup", "not run yet", cleanup_hint)
+
     body = ('<p class="sub">Live view of the board. Refreshes when you reload.</p>'
             '<table>%s</table>' % "".join(rows))
     return shell_page("Status", "/", body)
@@ -575,7 +610,7 @@ def status_page():
 def settings_page(values, message="", error=""):
     rows = []
     for key, kind, label, help_ in FIELDS:
-        cur = values.get(key, "")
+        cur = values.get(key, DEFAULTS.get(key, ""))
         if kind == "choice":
             opts = "".join(
                 '<option value="%s"%s>%s</option>'
@@ -588,7 +623,8 @@ def settings_page(values, message="", error=""):
             '<tr><th>%s<div class="k">%s</div></th><td>%s<div class="h">%s</div></td></tr>'
             % (esc(label), esc(key), control, esc(help_)))
     body = ('<p class="sub">Settings for the car board. Saving rewrites the config file; '
-            'the lane picks it up on its next run.</p>'
+            'the lane picks it up on its next run and the drive cleanup timer is updated '
+            'immediately.</p>'
             '<form method="post" action="/settings"><table>%s</table>'
             '<button type="submit">Save</button></form>' % "".join(rows))
     return shell_page("Settings", "/settings", body, message, error)
@@ -2024,6 +2060,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(settings_page(read_conf(),
                                                   error="Rejected: " + ", ".join(rejected)), 400)
             write_conf(updates)
+            if os.path.exists(CLEANUP_CMD):
+                rc, out = run([CLEANUP_CMD, "--install-timer"], timeout=20)
+                if rc != 0:
+                    return self.respond(settings_page(
+                        read_conf(),
+                        error="Saved, but the drive cleanup timer could not be updated: %s"
+                              % (out.strip() or "failed")), 500)
             return self.respond(settings_page(read_conf(), message="Saved."))
 
         self.respond(shell_page("Not found", "", '<p class="sub">No such page.</p>'), 404)

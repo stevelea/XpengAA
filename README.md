@@ -38,7 +38,7 @@ still the car board):
 | OBD stats page (SoC, SoH, cell voltages, module temps) | ✅ A5E `/obd-stats` |
 | MQTT broker config page + LAN/tailnet address failover | ✅ A5E `/mqtt` |
 | Restart components / reboot host from the web UI | ✅ A5E `/services` |
-| Delete-from-drive / retention logic | ✅ unit-tested (45 assertions) |
+| Delete-from-drive / retention logic | ✅ scheduled cleanup verified on A5E (50 unit assertions) |
 | Unattended archiving | ✅ `xpeng-loop.service`, running continuously |
 | Drive image larger than 64 GiB | ✅ 160 GiB on the A5E |
 | Two volumes on one USB port (dashcam + music) | ✅ recorder uses LUN 0, head unit plays LUN 1 |
@@ -69,7 +69,11 @@ Two lanes, because the data is not the same kind:
 - **Normal** — large, continuous (≈7.8 GB/day at both views). Syncs at home only.
 
 Nothing is ever deleted from the drive until a **size-verified** copy exists in the archive,
-and only once it is older than a retention window.
+and only once it is older than a retention window. Deletion is a separate daily task
+(`xpeng-drive-cleanup.timer`, default **04:00**, configurable on the settings page): it only
+takes the drive when the car has been quiet for a window, stops the gadget, mounts the image
+read-write, removes the index-verified clips past the window, then unmounts and restarts the
+gadget.
 
 ## Clip layout
 
@@ -144,7 +148,10 @@ All optional; the defaults are inert. Full list in
 | `XPENG_EMERGENCY_SYNC` | `always` | `always` / `home` / `off` |
 | `XPENG_NORMAL_SYNC` | `home` | `home` / `always` / `off` |
 | `XPENG_DRIVE_RETENTION_DAYS` | `14` | days a clip stays **on the drive** after it is archived; `0` = delete immediately after verify |
-| `XPENG_DELETE_AFTER_UPLOAD` | `1` | allow deleting from the drive at all |
+| `XPENG_DELETE_AFTER_UPLOAD` | `1` | allow the scheduled cleanup to delete from the drive at all |
+| `XPENG_CLEANUP_TIME` | `04:00` | daily drive-cleanup time, `HH:MM` local |
+| `XPENG_CLEANUP_QUIET_SECONDS` | `300` | only take the drive if the car has been quiet this long |
+| `XPENG_CLEANUP_WAIT_SECONDS` | `300` | at the scheduled time, wait this long for a quiet window before skipping |
 | `XPENG_VIEWS` | `front front_and_360` | archive all views, or `front` only (half the volume) |
 | `XPENG_RETENTION_DAYS` | `0` | keep the **NAS archive** for N days; `0` = forever |
 | `XPENG_EXTRA_DIRS` | *(empty)* | extra clip folders treated as emergency (e.g. a future XGuard folder) |
@@ -205,7 +212,7 @@ that at ~3 % of a core, software encoding costs ~43 %. See
 |---|---|---|
 | Clip layout | `TeslaCam/` | `XP_DCIM/`, `XP_EMER_DCIM/` |
 | Lanes | one archive run | emergency and normal, separate policies and cadences |
-| Deletion | after upload | after upload **and** a retention window, still gated on verification |
+| Deletion | after upload | scheduled daily cleanup, only verified clips past the retention window, only while the car is quiet |
 | Retention | snapshots/reflinks | none — dropped deliberately |
 | Web UI | `teslausb-www` (Tesla events) | optional settings page + lite local clip viewer |
 

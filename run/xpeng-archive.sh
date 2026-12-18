@@ -448,6 +448,10 @@ deleted=0
 kept=$ok
 if [ "$ok" -eq 0 ] && [ ! -s "$TMPDIR_RUN/oncard.sorted" ]; then
   :
+elif [ "${XPENG_DELETE_SCHEDULED:-0}" = "1" ]; then
+  # Deletion needs the image writable, which the read-only lane cannot do.
+  # xpeng-drive-cleanup.timer takes the volume at a quiet time instead.
+  log "drive deletion is scheduled - leaving clips for xpeng-drive-cleanup"
 elif [ "$DELETE_AFTER_UPLOAD" != "1" ]; then
   log "XPENG_DELETE_AFTER_UPLOAD=$DELETE_AFTER_UPLOAD - keeping clips on the drive"
 elif [ "$IDLE_OK" != "1" ]; then

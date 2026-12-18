@@ -100,6 +100,7 @@ install -m 755 "$REPO/run/xpeng-loop.sh" "$REPO/run/xpeng-archive.sh" \
                "$REPO/run/xpeng-network-state.sh" /usr/local/bin/
 [ -f "$REPO/run/xpeng-cam-mount.sh" ] && install -m 755 "$REPO/run/xpeng-cam-mount.sh" /usr/local/sbin/xpeng-cam-mount
 [ -f "$REPO/run/xpeng-fsck.sh" ] && install -m 755 "$REPO/run/xpeng-fsck.sh" /usr/local/sbin/xpeng-fsck
+[ -f "$REPO/run/xpeng-drive-cleanup.sh" ] && install -m 755 "$REPO/run/xpeng-drive-cleanup.sh" /usr/local/sbin/xpeng-drive-cleanup
 
 # --- 5. config ----------------------------------------------------------------
 if [ -e "$CONF" ]; then
@@ -122,12 +123,16 @@ export XPENG_VIEWS="front front_and_360"
 export XPENG_MIN_AGE="120"
 export XPENG_EMERGENCY_INTERVAL="120"
 export XPENG_NORMAL_INTERVAL="600"
-export XPENG_REQUIRE_IDLE_FOR_DELETE=1
+export XPENG_REQUIRE_IDLE_FOR_DELETE=0
 export XPENG_WAITFORIDLE=/usr/local/bin/waitforidle
 export XPENG_MTIME_SKEW_MINUTES=0
 export XPENG_RETENTION_DAYS="0"
 export XPENG_DRIVE_RETENTION_DAYS="14"
 export XPENG_DELETE_AFTER_UPLOAD="1"
+export XPENG_DELETE_SCHEDULED="1"
+export XPENG_CLEANUP_TIME="04:00"
+export XPENG_CLEANUP_QUIET_SECONDS="300"
+export XPENG_CLEANUP_WAIT_SECONDS="300"
 export XPENG_EXTRA_DIRS=""
 export XPENG_ARCHIVE_SUBDIR="dashcam/xpengusb"
 CONF_FILE

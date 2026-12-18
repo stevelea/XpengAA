@@ -20,9 +20,12 @@ Only a whitelist, each value validated against its own type before it is written
 |---|---|
 | `XPENG_EMERGENCY_SYNC` / `XPENG_NORMAL_SYNC` | `always` / `home` / `off` |
 | `XPENG_RETENTION_DAYS` | integer 0..3650 (0 = keep forever) |
-| `XPENG_DELETE_AFTER_UPLOAD` | `1` / `0` |
+| `XPENG_DELETE_AFTER_UPLOAD` | `1` / `0` — allow the scheduled drive cleanup to delete |
 | `XPENG_VIEWS` | "front only" or "all views" (shown with what each costs) |
 | `XPENG_DRIVE_RETENTION_DAYS` | integer 0..3650 — days a clip stays **on the car's drive** after being archived (default 14) |
+| `XPENG_CLEANUP_TIME` | `HH:MM` local time — daily drive-cleanup time (default `04:00`); saving rewrites the systemd timer immediately |
+| `XPENG_CLEANUP_QUIET_SECONDS` | integer 0..86400 — the drive is only taken if the car has been quiet this long (default 300) |
+| `XPENG_CLEANUP_WAIT_SECONDS` | integer 0..86400 — at the scheduled time, wait at most this long for a quiet window (default 300) |
 | `XPENG_MIN_AGE`, `XPENG_EMERGENCY_INTERVAL`, `XPENG_NORMAL_INTERVAL` | integers |
 | `XPENG_EXTRA_DIRS` | letters/digits/space/underscore/dot/dash |
 

@@ -11,6 +11,7 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 RUN="$HERE/run"
 NET="$RUN/xpeng-network-state.sh"
 ARCHIVE="$RUN/xpeng-archive.sh"
+CLEANUP="$RUN/xpeng-drive-cleanup.sh"
 
 PASS=0
 FAIL=0
@@ -295,6 +296,40 @@ touch -t 202601020000 "$OLD"
 XPENG_FORCE_STATE=other XPENG_NORMAL_SYNC=home XPENG_IDLE_OK=1 XPENG_DELETE_AFTER_UPLOAD=1 \
   bash "$ARCHIVE" normal 2> "$WORK/log20"
 check "never deletes what the archive lacks" 1 "$([ -f "$OLD" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+section "scheduled drive cleanup"
+# ---------------------------------------------------------------------------
+TIMER="$WORK/xpeng-drive-cleanup.timer"
+if XPENG_CLEANUP_TIME=04:15 XPENG_CLEANUP_TIMER_FILE="$TIMER" XPENG_SYSTEMCTL=true \
+     bash "$CLEANUP" --install-timer > "$WORK/log-cleanup-timer" 2>&1; then
+  ok "timer installs from the configured time"
+else
+  bad "timer installs from the configured time" "$(tail -3 "$WORK/log-cleanup-timer")"
+fi
+check "timer uses the configured time" "OnCalendar=*-*-* 04:15:00" \
+  "$(grep '^OnCalendar=' "$TIMER" 2>/dev/null || true)"
+if XPENG_CLEANUP_TIME=25:99 XPENG_CLEANUP_TIMER_FILE="$TIMER" XPENG_SYSTEMCTL=true \
+     bash "$CLEANUP" --install-timer > "$WORK/log-cleanup-badtime" 2>&1; then
+  bad "invalid cleanup time is rejected"
+else
+  ok "invalid cleanup time is rejected"
+fi
+
+reset_fixture
+lane_env
+# archive once, then run a lane past the window in scheduled mode: the lane must
+# leave the clips for the cleanup script instead of doing the broken inline rm
+XPENG_FORCE_STATE=home XPENG_IDLE_OK=1 XPENG_NORMAL_SYNC=home XPENG_DRIVE_RETENTION_DAYS=14 \
+  bash "$ARCHIVE" normal 2> "$WORK/logsc1"
+XPENG_FORCE_STATE=home XPENG_IDLE_OK=1 XPENG_NORMAL_SYNC=home XPENG_DRIVE_RETENTION_DAYS=14 \
+  XPENG_DELETE_SCHEDULED=1 bash "$ARCHIVE" normal 2> "$WORK/logsc2"
+check "scheduled mode keeps clips on the drive" 3 "$(count_lane XP_DCIM)"
+if grep -q 'drive deletion is scheduled' "$WORK/logsc2"; then
+  ok "scheduled mode says deletion is delegated"
+else
+  bad "scheduled mode says deletion is delegated" "$(tail -4 "$WORK/logsc2")"
+fi
 
 # ---------------------------------------------------------------------------
 section "retention prunes old clips only"

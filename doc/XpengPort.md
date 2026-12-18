@@ -539,29 +539,39 @@ type before writing, so `$(reboot)` in the text field is rejected rather than wr
 file is written temp-then-rename, and unrelated keys and comments are preserved. Install
 with `sudo bash tools/xpeng-settings/install.sh`, which also **purges nginx** from the Pi.
 
-### 7.12 Deleting from the car's drive: a 14 day window, gated on the archive
+### 7.12 Deleting from the car's drive: a scheduled 14 day window
 
-The drive is the car's own storage, so what leaves it matters. The rule is now:
+The drive is the car's own storage, so what leaves it matters. The rule is:
 
-> when the car is at home, delete a clip from the drive once it is **older than
-> `XPENG_DRIVE_RETENTION_DAYS`** (default **14**) **and the archive already holds it**.
+> delete a clip from the drive once it is **older than `XPENG_DRIVE_RETENTION_DAYS`**
+> (default **14**) **and the archive already holds it**, during the daily cleanup window.
 
-The second half is the important one, and it is enforced structurally rather than by
-trust: the delete list is the **intersection of the clips still on the drive with the
-archive index**, and that index is only appended to after a size-verified copy. A clip
-that failed to copy, or was never scanned, cannot be reached by this path at all.
+The second half is enforced structurally rather than by trust: the delete list is the
+**intersection of the clips still on the drive with the archive index**, and that index is
+only appended to after a size-verified copy. A clip that failed to copy, or was never
+scanned, cannot be reached by this path at all.
 
 ```
 drive ∩ archive index   ->  keep only those older than 14 days  ->  delete
 ```
 
-`XPENG_DRIVE_RETENTION_DAYS=0` restores the old behaviour: delete as soon as verified.
-Deletion also still requires `XPENG_DELETE_AFTER_UPLOAD=1` and `XPENG_IDLE_OK=1`, so the
-car must not be writing, and it happens on the **normal** lane, which only runs at home.
+Deletion needs the image writable, while the lanes only use a read-only mount so the car can
+keep writing. It is therefore a **separate scheduled task**,
+`xpeng-drive-cleanup.service` + `xpeng-drive-cleanup.timer` (daily, default **04:00**,
+`XPENG_CLEANUP_TIME`, editable on the settings page):
 
-One flow bug had to be fixed to make this work: when there was nothing new to copy the
-script returned early, so the sweep only ran on a day a new clip arrived. Copying and
-verifying are now skippable, and the sweep always runs.
+1. wait until `/backingfiles/cam_disk.bin` has not changed for
+   `XPENG_CLEANUP_QUIET_SECONDS` (default 300; wait at most
+   `XPENG_CLEANUP_WAIT_SECONDS`, default 300),
+2. stop `xpeng-loop`, `xpeng-cam` and `xpeng-gadget`,
+3. run `fsck.fat -a` if available, mount the image read-write, delete only index-listed
+   clips older than the window, `sync`, unmount,
+4. restart the gadget, the read-only view and the loop.
+
+`XPENG_DRIVE_RETENTION_DAYS=0` means delete as soon as a clip is verified; the daily timer
+still gates it. `XPENG_DELETE_AFTER_UPLOAD=0` disables deletion completely.
+`XPENG_DELETE_SCHEDULED=1` tells the lanes to skip their old inline deletion path (the A5E
+default). The inline path remains only for installations that have not moved to the timer.
 
 ### 7.13 Views: a real choice, with its cost shown
 

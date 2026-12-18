@@ -40,6 +40,10 @@ idle_checked_at=0
 
 function car_is_idle {
   local now="$1"
+  if [ "${XPENG_DELETE_SCHEDULED:-0}" = "1" ]; then
+    # The lanes no longer delete from the drive; the scheduled cleanup does.
+    return 0
+  fi
   if [ "$REQUIRE_IDLE_FOR_DELETE" != "1" ]; then
     # No gadget to protect, or deletion explicitly allowed without a check.
     return 0

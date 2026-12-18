@@ -20,7 +20,7 @@ is the fallback board. All three paths still work. The A5E is reached over the t
 the Mac cannot ARP Wi-Fi clients on the LAN, so LAN SSH goes via a jump host.
 
 **Branch `main` holds the first implementation:** `run/xpeng-{loop,archive,network-state}.sh`
-behind `XPENG_MODE=true`, with `tests/xpeng-test.sh` (45 assertions, runs on macOS/Linux, no
+behind `XPENG_MODE=true`, with `tests/xpeng-test.sh` (50 assertions, runs on macOS/Linux, no
 board needed). The Tesla path is untouched when `XPENG_MODE` is off. Start with
 [`doc/A5E.md`](doc/A5E.md) for the current board, then
 [`doc/XpengPort.md`](doc/XpengPort.md) for the measured car layout, the design and the
@@ -30,11 +30,15 @@ hardware verdicts.
 
 - `run/archiveloop` — the Tesla supervisor. It `exec`s `run/xpeng-loop.sh` when
   `XPENG_MODE=true`; otherwise unchanged.
-- `run/xpeng-loop.sh` — two lanes, two cadences, idle-gated deletion (`XPENG_RUN_ONCE=1`
-  for a single pass).
+- `run/xpeng-loop.sh` — two lanes, two cadences (`XPENG_RUN_ONCE=1` for a single
+  pass); deletion is delegated to the scheduled cleanup when `XPENG_DELETE_SCHEDULED=1`.
 - `run/xpeng-archive.sh` — one lane: scan → settle window → dedupe index → rsync →
-  verify by size → delete (only when idle). Takes a *directory* as source, so it runs on
-  any box.
+  verify by size. Deletion is delegated to the scheduled cleanup (`XPENG_DELETE_SCHEDULED=1`)
+  on boards that have it. Takes a *directory* as source, so it runs on any box.
+- `run/xpeng-drive-cleanup.sh` — daily scheduled deletion: quiet check, stop gadget/cam/loop,
+  fsck, rw-mount the image, delete index-verified clips past the retention window, unmount,
+  restart. Installed with `xpeng-drive-cleanup.service` + `.timer`; time is
+  `XPENG_CLEANUP_TIME` (default 04:00, editable on the settings page).
 - `run/xpeng-network-state.sh` — prints `home|wifi|other|none`; `XPENG_FORCE_STATE` for tests.
 - `run/xpeng-wifi-home.sh` — switches back to the home SSID (`XPENG_HOME_SSID`, from the
   root-only config) once it is visible. NetworkManager does not preempt an active connection,
@@ -136,14 +140,14 @@ hardware verdicts.
   (the root filesystem is read-only) — same treatment as `/var/lib/NetworkManager`.
 - **The A5E vendor kernel has no `/proc/<pid>/io`** (`CONFIG_TASK_IO_ACCOUNTING` off, so
   not even `/proc/1/io` exists). `run/waitforidle` therefore never leaves its
-  UNDETERMINED state there and returns "busy" after 90 s. Deletion still happens because
-  `XPENG_REQUIRE_IDLE_FOR_DELETE` defaults to 0 — do not set it to 1 on that board
-  without another idle signal. `tools/xpeng-music-import.sh` uses the cam image's mtime
-  (`/backingfiles/cam_disk.bin`) as its "is the car writing?" signal instead.
+  UNDETERMINED state there and returns "busy" after 90 s; do not set
+  `XPENG_REQUIRE_IDLE_FOR_DELETE=1` there. The scheduled cleanup uses the cam image's
+  mtime (`/backingfiles/cam_disk.bin`) as its "is the car writing?" signal instead,
+  as does `tools/xpeng-music-import.sh`.
 - **A gadget stop/start is not free**: the car re-enumerated by itself after one (verified
   2026-12-06, recorder resumed within seconds), but the drive is away for the whole copy
   plus the fsync — ~50 s for 928 MB — not "a few seconds".
-- **Drive deletion currently fails on the A5E**: `xpeng-archive.sh` runs `rm` against the read-only `/mnt/cam` mount, so every clip older than `XPENG_DRIVE_RETENTION_DAYS` logs `could not delete ... Read-only file system`. Normal clips are rotated by the car; emergency clips accumulate. Fixing it needs stop-gadget → rw-mount → delete → unmount → restart-gadget (and a real idle signal — `XPENG_REQUIRE_IDLE_FOR_DELETE=1` is set on the A5E). `xpeng-fsck.service` does exist now (installed by `tools/xpeng-install-units.sh`) and repairs the dirty FAT before the gadget binds.
+- **Drive deletion is a scheduled job, not an inline lane step** (since 2026-12-19). `run/xpeng-archive.sh` only reads the read-only `/mnt/cam`; `rm` there always failed. `xpeng-drive-cleanup.timer` (daily at `XPENG_CLEANUP_TIME`, default 04:00, editable on the settings page) runs `run/xpeng-drive-cleanup.sh`: waits for the cam image to be quiet (`XPENG_CLEANUP_QUIET_SECONDS`), stops `xpeng-loop`/`xpeng-cam`/`xpeng-gadget`, runs fsck, mounts the image read-write, deletes only index-listed clips older than `XPENG_DRIVE_RETENTION_DAYS`, unmounts, restarts the three services. `XPENG_DELETE_SCHEDULED=1` tells the lanes to skip their old inline deletion; the A5E default config sets it. `xpeng-fsck.service` repairs the dirty FAT before the gadget binds.
 - **Root's D-Bus connections can be exhausted by a leaking client.** The limit is 256 per
   user (compiled into dbus-daemon; commented out in `/usr/share/dbus-1/system.conf`).
   When it is hit, `nmcli` and other root bus clients fail with `LimitsExceeded`, while
