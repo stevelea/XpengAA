@@ -1,5 +1,12 @@
 # XpengUSB
 
+> **Experimental XpengAA fork:** the aim is to run Android Auto (`aa-proxy-rs`) and
+> the dashcam archiver on the same Radxa Cubie A5E. There is no working integration
+> yet. Read [`doc/AAProxy.md`](doc/AAProxy.md) for the gadget constraint, options and
+> first experiments. The car's known-good repository remains
+> [stevelea/XpengUSB](https://github.com/stevelea/XpengUSB); its current `main` is
+> available here as `xpengusb/main`.
+
 An ARM board that presents itself to an **XPENG** as a USB drive, copies the car's
 dashcam clips to a NAS, and keeps the car's drive clear — with the car's own dashcam
 still working normally.

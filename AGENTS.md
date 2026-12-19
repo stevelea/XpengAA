@@ -1,5 +1,13 @@
 # XpengUSB
 
+> **XpengAA fork:** this repository is the experimental fork of XpengUSB for running
+> Android Auto (`aa-proxy-rs`) alongside the dashcam archiver on the same Radxa
+> Cubie A5E. The integration constraints and plan are in
+> [`doc/AAProxy.md`](doc/AAProxy.md). The XpengUSB baseline is available here as
+> `xpengusb/main`; the integration work is on `main` (and the `aa-proxy` branch
+> while experiments are in progress). The car's known-good repository is
+> [stevelea/XpengUSB](https://github.com/stevelea/XpengUSB).
+
 Fork of `stevelea/teslausb` (upstream `marcone/teslausb`), being turned into an
 **XPENG** dashcam archiver: a small ARM board presents itself to the car as a USB
 drive, archives `XP_DCIM` / `XP_EMER_DCIM` clips to a NAS (or Google Drive via
@@ -160,7 +168,7 @@ hardware verdicts.
 <!-- dsh-context-pointer -->
 ## Workspace context — read before exploring
 
-Cross-machine context for this workspace: `/Volumes/projects/Work/.harness/context/Volumes-projects-XpengUSB.md`
+Cross-machine context for this workspace: `/Volumes/projects/Work/.harness/context/Volumes-projects-XpengAA.md`
 (purpose, layout, commands, current state, open threads, gotchas). Read it first;
 it is maintained by the `dsh-context` skill. Update its **Current state** and
 **Open threads** before you finish a session that changed anything, and bump the
